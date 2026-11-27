@@ -1,0 +1,268 @@
+diff --git a/sf3d/models/mesh.py b/sf3d/models/mesh.py
+index 6b56cc2..2e1c01b 100644
+--- a/sf3d/models/mesh.py
++++ b/sf3d/models/mesh.py
+@@ -3,9 +3,7 @@ from __future__ import annotations
+ import math
+ from typing import Any, Dict, Optional
+ 
+-import gpytoolbox
+ import numpy as np
+-import pynanoinstantmeshes
+ import torch
+ import torch.nn.functional as F
+ import trimesh
+@@ -156,6 +154,8 @@ class Mesh:
+         quad_smooth_iter: int = 2,
+         quad_align_to_boundaries: bool = False,
+     ) -> Mesh:
++        import pynanoinstantmeshes
++
+         if quad_vertex_count < 0:
+             quad_vertex_count = self.v_pos.shape[0]
+         v_pos = self.v_pos.detach().cpu().numpy().astype(np.float32)
+@@ -188,6 +188,8 @@ class Mesh:
+         triangle_remesh_steps: int = 10,
+         triangle_vertex_count=-1,
+     ):
++        import gpytoolbox
++
+         if triangle_vertex_count > 0:
+             reduction = triangle_vertex_count / self.v_pos.shape[0]
+             print("Triangle reduction:", reduction)
+diff --git a/sf3d/models/transformers/backbone.py b/sf3d/models/transformers/backbone.py
+index e96d344..14603ad 100644
+--- a/sf3d/models/transformers/backbone.py
++++ b/sf3d/models/transformers/backbone.py
+@@ -64,15 +64,34 @@ class CrossAttention(nn.Module):
+         k = self.wk(x_kv).reshape(B, N_kv, self.num_heads, C // self.num_heads)
+         v = self.wv(x_kv).reshape(B, N_kv, self.num_heads, C // self.num_heads)
+ 
+-        #  attention
+-        x = torch.nn.functional.scaled_dot_product_attention(
+-            q.permute(0, 2, 1, 3),
+-            k.permute(0, 2, 1, 3),
+-            v.permute(0, 2, 1, 3),
+-            attn_mask=None,
+-            dropout_p=self.attn_drop,
+-            scale=self.scale,
+-        ).permute(0, 2, 1, 3)
++        q_h = q.permute(0, 2, 1, 3).contiguous()
++        k_h = k.permute(0, 2, 1, 3).contiguous()
++        v_h = v.permute(0, 2, 1, 3).contiguous()
++
++        if (not self.training) and (N_q * N_kv > 4_000_000):
++            chunk = max(256, 4_000_000 // max(1, N_kv))
++            outs = []
++            for start in range(0, N_q, chunk):
++                outs.append(
++                    torch.nn.functional.scaled_dot_product_attention(
++                        q_h[:, :, start : start + chunk],
++                        k_h,
++                        v_h,
++                        attn_mask=None,
++                        dropout_p=self.attn_drop,
++                        scale=self.scale,
++                    )
++                )
++            x = torch.cat(outs, dim=2).permute(0, 2, 1, 3)
++        else:
++            x = torch.nn.functional.scaled_dot_product_attention(
++                q_h,
++                k_h,
++                v_h,
++                attn_mask=None,
++                dropout_p=self.attn_drop,
++                scale=self.scale,
++            ).permute(0, 2, 1, 3)
+ 
+         # [B, N_q, H, C/H] -> [B, N_q, C]
+         x = x.reshape(B, N_q, C)
+diff --git a/sf3d/system.py b/sf3d/system.py
+index 1ed146c..c90393b 100644
+--- a/sf3d/system.py
++++ b/sf3d/system.py
+@@ -322,21 +322,22 @@ class SF3D(BaseModule):
+         vertex_count: int = -1,
+         estimate_illumination: bool = False,
+     ) -> Tuple[List[trimesh.Trimesh], dict[str, Any]]:
+-        batch["rgb_cond"] = self.image_processor(
+-            batch["rgb_cond"], self.cfg.cond_image_size
+-        )
+-        batch["mask_cond"] = self.image_processor(
+-            batch["mask_cond"], self.cfg.cond_image_size
+-        )
+-        scene_codes, non_postprocessed_codes = self.get_scene_codes(batch)
+-
+-        global_dict = {}
+-        if self.image_estimator is not None:
+-            global_dict.update(
+-                self.image_estimator(batch["rgb_cond"] * batch["mask_cond"])
++        with torch.no_grad():
++            batch["rgb_cond"] = self.image_processor(
++                batch["rgb_cond"], self.cfg.cond_image_size
++            )
++            batch["mask_cond"] = self.image_processor(
++                batch["mask_cond"], self.cfg.cond_image_size
+             )
+-        if self.global_estimator is not None and estimate_illumination:
+-            global_dict.update(self.global_estimator(non_postprocessed_codes))
++            scene_codes, non_postprocessed_codes = self.get_scene_codes(batch)
++
++            global_dict = {}
++            if self.image_estimator is not None:
++                global_dict.update(
++                    self.image_estimator(batch["rgb_cond"] * batch["mask_cond"])
++                )
++            if self.global_estimator is not None and estimate_illumination:
++                global_dict.update(self.global_estimator(non_postprocessed_codes))
+ 
+         device = get_device()
+         with torch.no_grad():
+diff --git a/texture_baker/setup.py b/texture_baker/setup.py
+index d0fbf09..f278b45 100644
+--- a/texture_baker/setup.py
++++ b/texture_baker/setup.py
+@@ -20,7 +20,8 @@ def get_extensions():
+     use_metal = (
+         os.getenv("USE_METAL", "1" if torch.backends.mps.is_available() else "0") == "1"
+     )
+-    use_native_arch = os.getenv("USE_NATIVE_ARCH", "1") == "1"
++    is_mac = platform.system() == "Darwin"
++    use_native_arch = (not is_mac) and os.getenv("USE_NATIVE_ARCH", "1") == "1"
+     if debug_mode:
+         print("Compiling in debug mode")
+ 
+@@ -29,16 +30,19 @@ def get_extensions():
+ 
+     is_hip_extension = True if ((os.environ.get('ROCM_HOME') is not None) and (torch.version.hip is not None)) else False
+ 
+-    extra_link_args = []
++    extra_link_args = ["-arch", "arm64"] if is_mac else []
++    cxx_flags = [
++        "-O3" if not debug_mode else "-O0",
++        "-fdiagnostics-color=always",
++    ]
++    if is_mac:
++        cxx_flags.extend(["-arch", "arm64", "-mmacosx-version-min=10.15"])
++    else:
++        cxx_flags.append("-fopenmp")
++        if use_native_arch:
++            cxx_flags.append("-march=native")
+     extra_compile_args = {
+-        "cxx": [
+-            "-O3" if not debug_mode else "-O0",
+-            "-fdiagnostics-color=always",
+-            "-fopenmp",
+-        ]
+-        + ["-march=native"]
+-        if use_native_arch
+-        else [],
++        "cxx": cxx_flags,
+         "nvcc": [
+             "-O3" if not debug_mode else "-O0",
+         ],
+diff --git a/texture_baker/texture_baker/baker.py b/texture_baker/texture_baker/baker.py
+index 61e4425..0dd94db 100644
+--- a/texture_baker/texture_baker/baker.py
++++ b/texture_baker/texture_baker/baker.py
+@@ -26,8 +26,8 @@ class TextureBaker(nn.Module):
+             Tensor, bake_resolution bake_resolution 4, float: Rasterized map
+         """
+         return torch.ops.texture_baker_cpp.rasterize(
+-            uv, face_indices.to(torch.int32), bake_resolution
+-        )
++            uv.detach().cpu(), face_indices.detach().cpu().to(torch.int32), bake_resolution
++        ).to(uv.device)
+ 
+     def get_mask(self, rast: Tensor) -> Tensor:
+         """
+@@ -60,8 +60,8 @@ class TextureBaker(nn.Module):
+             Tensor, bake_resolution bake_resolution 3, float: Interpolated attributes
+         """
+         return torch.ops.texture_baker_cpp.interpolate(
+-            attr, face_indices.to(torch.int32), rast
+-        )
++            attr.detach().cpu(), face_indices.detach().cpu().to(torch.int32), rast.detach().cpu()
++        ).to(attr.device)
+ 
+     def forward(
+         self,
+@@ -83,4 +83,4 @@ class TextureBaker(nn.Module):
+             Tensor, bake_resolution bake_resolution 3, float: Baked texture
+         """
+         rast = self.rasterize(uv, face_indices, bake_resolution)
+-        return self.interpolate(attr, rast, face_indices, uv)
++        return self.interpolate(attr, rast, face_indices)
+diff --git a/texture_baker/texture_baker/csrc/baker.cpp b/texture_baker/texture_baker/csrc/baker.cpp
+index f927664..259866b 100644
+--- a/texture_baker/texture_baker/csrc/baker.cpp
++++ b/texture_baker/texture_baker/csrc/baker.cpp
+@@ -2,7 +2,9 @@
+ #include <ATen/Context.h>
+ #include <chrono>
+ #include <cmath>
++#ifdef _OPENMP
+ #include <omp.h>
++#endif
+ #include <torch/extension.h>
+ #ifndef __ARM_ARCH_ISA_A64
+ #include <immintrin.h>
+diff --git a/uv_unwrapper/setup.py b/uv_unwrapper/setup.py
+index 7e2dc68..43f10d3 100644
+--- a/uv_unwrapper/setup.py
++++ b/uv_unwrapper/setup.py
+@@ -20,18 +20,16 @@ def get_extensions():
+     use_native_arch = not is_mac and os.getenv("USE_NATIVE_ARCH", "1") == "1"
+     extension = CppExtension
+ 
+-    extra_link_args = []
+-    extra_compile_args = {
+-        "cxx": [
+-            "-O3" if not debug_mode else "-O0",
+-            "-fdiagnostics-color=always",
+-            ("-Xclang " if is_mac else "") + "-fopenmp",
+-        ]
+-        + ["-march=native"]
+-        if use_native_arch
+-        else []
+-        + ["-mmacosx-version-min=10.15"] if is_mac else [],
+-    }
++    extra_link_args = ["-arch", "arm64"] if is_mac else []
++    cxx_flags = [
++        "-O3" if not debug_mode else "-O0",
++        "-fdiagnostics-color=always",
++    ]
++    if is_mac:
++        cxx_flags.extend(["-arch", "arm64", "-mmacosx-version-min=10.15"])
++    elif use_native_arch:
++        cxx_flags.extend(["-fopenmp", "-march=native"])
++    extra_compile_args = {"cxx": cxx_flags}
+     if debug_mode:
+         extra_compile_args["cxx"].append("-g")
+         extra_compile_args["cxx"].append("-UNDEBUG")
+@@ -56,9 +54,7 @@ def get_extensions():
+             define_macros=define_macros,
+             extra_compile_args=extra_compile_args,
+             extra_link_args=extra_link_args,
+-            libraries=["c10", "torch", "torch_cpu", "torch_python"] + ["omp"]
+-            if is_mac
+-            else [],
++            libraries=["c10", "torch", "torch_cpu", "torch_python"] if is_mac else [],
+         )
+     )
+ 
+diff --git a/uv_unwrapper/uv_unwrapper/csrc/unwrapper.cpp b/uv_unwrapper/uv_unwrapper/csrc/unwrapper.cpp
+index e76bd62..e349242 100644
+--- a/uv_unwrapper/uv_unwrapper/csrc/unwrapper.cpp
++++ b/uv_unwrapper/uv_unwrapper/csrc/unwrapper.cpp
+@@ -4,7 +4,9 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstring>
++#ifdef _OPENMP
+ #include <omp.h>
++#endif
+ #include <set>
+ #include <torch/extension.h>
+ #include <vector>

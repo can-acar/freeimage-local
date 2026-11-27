@@ -111,6 +111,19 @@ Tips:
 - **Prompts:** Z-Image Turbo likes plain, descriptive English: subject, setting, light, style. No negative prompt is needed (CFG is 1.0).
 - **Sizes:** any multiple of 64. 1024×1024, 896×1152 (3:4), 768×1344 (9:16) and 1344×768 (16:9) all work well.
 
+### Web UI dependencies (image → 3D)
+
+`./fi serve` needs a Python environment with PyTorch, Hunyuan3D-2 and a patched Stable Fast 3D. Tested on Apple Silicon (MPS):
+
+```bash
+python3.11 -m venv .venv
+git clone https://github.com/Stability-AI/stable-fast-3d vendor/stable-fast-3d
+git -C vendor/stable-fast-3d checkout ff21fc4 && git -C vendor/stable-fast-3d apply ../../scripts/sf3d-mps.patch
+.venv/bin/pip install -r requirements-3d.txt
+```
+
+Set `OGAME_MODELS_DIR=/path/to/models` before `./fi serve` to enable the OGame export button.
+
 ## What didn't help
 
 Tested on the same card so you don't have to:

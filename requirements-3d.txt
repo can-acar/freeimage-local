@@ -1,0 +1,21 @@
+torch==2.15.0
+numpy==2.4.6
+scipy==1.17.1
+pillow==13.0.0
+trimesh==5.2.1
+pyfqmr==0.5.0
+diffusers==0.37.1
+transformers==4.57.6
+accelerate==1.16.0
+optimum-quanto==0.2.7
+huggingface-hub==0.36.2
+rembg==2.0.87
+onnxruntime==1.32.0
+omegaconf==2.4.0
+jaxtyping==0.3.11
+einops==0.8.2
+open-clip-torch==4.2.2
+safetensors==0.8.0
+hy3dgen @ git+https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git@f8db63096c8282cb27354314d896feba5ba6ff8a
+./vendor/stable-fast-3d/texture_baker
+./vendor/stable-fast-3d/uv_unwrapper

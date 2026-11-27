@@ -1644,6 +1644,7 @@ def generate_text_to_3d(body: dict) -> dict:
             "height": int(body.get("height_2d", 512)),
             "steps": int(body.get("steps_2d", 6)),
             "seed": body.get("seed"),
+            "anatomy_guard": body.get("anatomy_guard", True),
         }
     )
 
@@ -1733,12 +1734,8 @@ def delete_output_item(body: dict) -> dict:
 
 
 def clear_outputs() -> dict:
-    deleted_count = 0
-    for item in OUT.iterdir():
-        if item.is_file():
-            item.unlink()
-            deleted_count += 1
-    return {"success": True, "deleted_count": deleted_count}
+    deleted = [f for meta in OUT.glob("*.json") for f in delete_output_item({"id": meta.stem})["deleted"]]
+    return {"success": True, "deleted_count": len(deleted)}
 
 
 def list_history(limit: int = 80) -> list[dict]:
