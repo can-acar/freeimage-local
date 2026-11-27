@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 import trimesh
 from PIL import Image, ImageOps
-from scipy.ndimage import binary_erosion, distance_transform_edt, gaussian_filter
+from scipy.ndimage import binary_dilation, binary_erosion, binary_fill_holes, distance_transform_edt, gaussian_filter, map_coordinates, maximum_filter
 from scipy.spatial import cKDTree
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +40,7 @@ SAMPLES.mkdir(parents=True, exist_ok=True)
 
 GPU_LOCK = threading.Lock()
 SAFE_NAME = re.compile(r"^[\w.-]+\.(png|jpg|jpeg|webp|glb|obj)$", re.IGNORECASE)
+SAFE_ID = re.compile(r"^[\w.-]+$")
 
 OGAME_SHIP_TYPES = [
     "cruiser",
@@ -62,25 +63,25 @@ PROMPT_PRESETS = [
         "category": "Spaceships",
         "title": "Aurora Heavy Cruiser",
         "sample_name": "aurora-cruiser.png",
-        "prompt": "Sleek white and titanium sci-fi interstellar heavy cruiser warship with glowing cyan ion thrusters, dorsal railgun turrets, hard surface armor plating, isometric 3/4 view, isolated on pure white background, studio lighting, 3D game asset",
+        "prompt": "Sleek white and titanium sci-fi interstellar heavy cruiser warship seen from a front-left 3/4 isometric angle, sharp tapered armored nose bow pointing front-left with twin forward laser cannons and dark armored cockpit bridge facing forward, dorsal railgun turrets along the mid-hull, swept armored hull plating, rear propulsion engines strictly tucked at the back stern facing backward away from the nose, realistic aerospace engineering, strictly bilateral symmetry, isolated on pure white background, even shadowless studio lighting, 3D game asset",
     },
     {
         "category": "Spaceships",
         "title": "Battlecruiser Ares",
         "sample_name": "battlecruiser.jpg",
-        "prompt": "Massive armored sci-fi space battlecruiser flagship with heavy twin cannon batteries, command bridge tower, and blue plasma engine nozzles, isometric 3/4 view, isolated on solid white background, PBR metal texture",
+        "prompt": "Massive armored sci-fi space battlecruiser flagship seen from a front-left 3/4 isometric angle, heavy wedge-shaped armored bow nose pointing forward with recessed forward weapon bays, elevated mid-ship command bridge tower facing forward, twin heavy dorsal cannon batteries, propulsion engine block strictly at the rear stern facing backward, realistic naval spacecraft architecture, strictly symmetric hull, isolated on solid white background, PBR metal texture",
     },
     {
         "category": "Spaceships",
         "title": "Valkyrie Interceptor",
         "sample_name": "lightFighter.jpg",
-        "prompt": "Agile swept-wing sci-fi starfighter interceptor, matte gunmetal hull with glowing teal cockpit canopy and twin plasma cannons, isometric 3/4 angle, isolated on solid plain white background, no shadows, clean silhouette",
+        "prompt": "Agile swept-wing sci-fi starfighter interceptor seen from a front-left 3/4 isometric angle, needle-sharp pointed nose cone with twin forward plasma cannons, sleek tinted teal cockpit canopy facing forward toward the nose, swept-back delta wings with underwing missiles, jet exhaust nozzles strictly at the rear tail facing backward, realistic aerospace design, bilateral symmetry, isolated on solid plain white background, no shadows, clean silhouette",
     },
     {
         "category": "Spaceships",
         "title": "Atlas Heavy Freighter",
         "sample_name": "largeCargo.jpg",
-        "prompt": "Industrial deep-space cargo freighter ship carrying modular orange armored ore containers, heavy thruster block, sci-fi hard-surface design, isometric 3/4 view, isolated on white studio background",
+        "prompt": "Industrial deep-space cargo freighter ship seen from a front-left 3/4 isometric angle, armored forward cab bridge facing front-left, long central spine carrying modular orange armored ore containers along the mid-body, heavy propulsion thruster block mounted strictly at the rear tail stern facing backward, coherent sci-fi industrial engineering, bilateral symmetry, isolated on white studio background",
     },
     {
         "category": "Facilities",
@@ -277,34 +278,6 @@ def run_sf3d_triplane_encoding(sf3d_model, rgba_image: Image.Image):
     return scene_codes, global_dict
 
 
-def build_sf3d_surface_sampler(
-    ref_verts: np.ndarray,
-    ref_faces: np.ndarray,
-    sample_count: int = 180000,
-) -> tuple[cKDTree, np.ndarray, float]:
-    ref_tri = trimesh.Trimesh(
-        vertices=np.asarray(ref_verts, dtype=np.float32),
-        faces=np.asarray(ref_faces, dtype=np.int32),
-        process=True,
-    )
-    ref_tri.fix_normals()
-    if len(ref_tri.faces) > 0:
-        radial_dots = np.sum(ref_tri.face_normals * (ref_tri.triangles_center - ref_tri.centroid), axis=1)
-        if float(radial_dots.mean()) < 0:
-            ref_tri.invert()
-
-    pts, face_ids = trimesh.sample.sample_surface(ref_tri, sample_count)
-    ref_pts = np.asarray(pts, dtype=np.float32)
-    ref_nrms = np.asarray(ref_tri.face_normals[face_ids], dtype=np.float32)
-    nrm_len = np.linalg.norm(ref_nrms, axis=1, keepdims=True)
-    ref_nrms = ref_nrms / np.maximum(nrm_len, 1e-6)
-
-    ref_ext = ref_pts.max(axis=0) - ref_pts.min(axis=0)
-    normal_weight = float(max(ref_ext.max(), 1e-4)) * 0.22
-    ref_6d = np.hstack([ref_pts, ref_nrms * normal_weight]).astype(np.float32)
-    return cKDTree(ref_6d), ref_pts, normal_weight
-
-
 def query_sf3d_decoder_chunked(
     sf3d_model,
     positions: torch.Tensor,
@@ -326,6 +299,438 @@ def query_sf3d_decoder_chunked(
     return {key: torch.cat(vals, dim=0) for key, vals in accum.items()}
 
 
+def build_sf3d_decoded_surface_field(
+    sf3d_model,
+    scene_code: torch.Tensor,
+    ref_verts: np.ndarray,
+    ref_faces: np.ndarray,
+    sample_count: int = 120000,
+) -> tuple[cKDTree, np.ndarray, np.ndarray, float]:
+    ref_tri = trimesh.Trimesh(
+        vertices=np.asarray(ref_verts, dtype=np.float32),
+        faces=np.asarray(ref_faces, dtype=np.int32),
+        process=True,
+    )
+    ref_tri.fix_normals()
+    if len(ref_tri.faces) > 0:
+        radial_dots = np.sum(ref_tri.face_normals * (ref_tri.triangles_center - ref_tri.centroid), axis=1)
+        if float(radial_dots.mean()) < 0:
+            ref_tri.invert()
+
+    pts, face_ids = trimesh.sample.sample_surface(ref_tri, sample_count)
+    ref_pts = np.asarray(pts, dtype=np.float32)
+    ref_nrms = np.asarray(ref_tri.face_normals[face_ids], dtype=np.float32)
+    nrm_len = np.linalg.norm(ref_nrms, axis=1, keepdims=True)
+    ref_nrms = ref_nrms / np.maximum(nrm_len, 1e-6)
+
+    with torch.no_grad():
+        ref_pts_t = torch.from_numpy(ref_pts).to(sf3d_model.device, dtype=torch.float32)
+        decoded = query_sf3d_decoder_chunked(sf3d_model, ref_pts_t, scene_code)
+        ref_albedo = decoded["features"].clamp(0.0, 1.0).detach().cpu().numpy().astype(np.float32)
+        pnrm = decoded["perturb_normal"]
+        pnrm = F.normalize(pnrm, dim=-1)
+        ref_perturb_nrm = pnrm.detach().cpu().numpy().astype(np.float32)
+
+    ref_ext = ref_pts.max(axis=0) - ref_pts.min(axis=0)
+    normal_weight = float(max(ref_ext.max(), 1e-4)) * 0.22
+    ref_6d = np.hstack([ref_pts, ref_nrms * normal_weight]).astype(np.float32)
+    return cKDTree(ref_6d), ref_albedo, ref_perturb_nrm, normal_weight
+
+
+def calibrate_albedo_to_source(albedo_fg: np.ndarray, source_rgba: Image.Image) -> np.ndarray:
+    rgba = source_rgba.convert("RGBA")
+    arr = np.asarray(rgba, dtype=np.float32) / 255.0
+    alpha = arr[:, :, 3]
+    if float(alpha.min()) < 250.0 / 255.0:
+        fg_mask = alpha > (40.0 / 255.0)
+    else:
+        rgb_all = arr[:, :, :3]
+        border = np.concatenate([rgb_all[0, :], rgb_all[-1, :], rgb_all[:, 0], rgb_all[:, -1]], axis=0)
+        bg_rgb = np.median(border, axis=0)
+        fg_mask = np.linalg.norm(rgb_all - bg_rgb, axis=2) > (20.0 / 255.0)
+
+    if int(fg_mask.sum()) >= 64:
+        src_rgb = arr[:, :, :3][fg_mask]
+    else:
+        src_rgb = arr[:, :, :3].reshape(-1, 3)
+
+    src_mean = src_rgb.mean(axis=0)
+    src_std = np.maximum(src_rgb.std(axis=0), 0.03)
+    alb_mean = albedo_fg.mean(axis=0)
+    alb_std = np.maximum(albedo_fg.std(axis=0), 0.03)
+    scale = np.clip(src_std / alb_std, 0.72, 1.38)
+    matched = (albedo_fg - alb_mean) * scale + src_mean
+    return np.clip(albedo_fg * 0.15 + matched * 0.85, 0.0, 1.0).astype(np.float32)
+
+
+def project_points_camera(
+    pts: np.ndarray,
+    az_deg: float,
+    el_deg: float,
+    roll_deg: float,
+    dist: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    az = np.radians(az_deg)
+    el = np.radians(el_deg)
+    rl = np.radians(roll_deg)
+    ca, sa = np.cos(az), np.sin(az)
+    ce, se = np.cos(el), np.sin(el)
+    x1 = pts[:, 0] * ca + pts[:, 2] * sa
+    y1 = pts[:, 1]
+    z1 = -pts[:, 0] * sa + pts[:, 2] * ca
+    x2 = x1
+    y2 = y1 * ce - z1 * se
+    z2 = y1 * se + z1 * ce
+    if roll_deg != 0.0:
+        cr, sr = np.cos(rl), np.sin(rl)
+        x3 = x2 * cr - y2 * sr
+        y3 = x2 * sr + y2 * cr
+    else:
+        x3, y3 = x2, y2
+    if dist > 0.0:
+        denom = np.maximum(dist - z2, 0.5)
+        x_p = x3 / denom
+        y_p = y3 / denom
+    else:
+        x_p = x3
+        y_p = y3
+    cam_dir = np.array([-sa * ce, se, ca * ce], dtype=np.float32)
+    return x_p.astype(np.float32), y_p.astype(np.float32), z2.astype(np.float32), cam_dir
+
+
+def prepare_projection_source(source_rgba: Image.Image) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    arr = np.asarray(source_rgba.convert("RGBA"), dtype=np.float32) / 255.0
+    alpha = arr[:, :, 3]
+    if float(alpha.min()) < 250.0 / 255.0:
+        fg_mask = alpha > (30.0 / 255.0)
+    else:
+        rgb_all = arr[:, :, :3]
+        border = np.concatenate([rgb_all[0, :], rgb_all[-1, :], rgb_all[:, 0], rgb_all[:, -1]], axis=0)
+        bg_rgb = np.median(border, axis=0)
+        fg_mask = np.linalg.norm(rgb_all - bg_rgb, axis=2) > (20.0 / 255.0)
+
+    ys, xs = np.where(fg_mask)
+    if len(ys) == 0 or len(xs) == 0:
+        crop_rgb = arr[:, :, :3].copy()
+        crop_alpha = np.ones(arr.shape[:2], dtype=np.float32)
+    else:
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        crop_rgb = arr[y0:y1, x0:x1, :3].copy()
+        crop_alpha = fg_mask[y0:y1, x0:x1].astype(np.float32)
+
+    dist_in = distance_transform_edt(crop_alpha > 0.5).astype(np.float32)
+    solid = dist_in >= 2.0
+    if not solid.any():
+        solid = crop_alpha > 0.5
+    if solid.any() and not solid.all():
+        idx = distance_transform_edt(~solid, return_distances=False, return_indices=True)
+        clean_rgb = crop_rgb[idx[0], idx[1]]
+    else:
+        clean_rgb = crop_rgb
+    return clean_rgb.astype(np.float32), crop_alpha.astype(np.float32), dist_in
+
+
+def fit_camera_to_rgba(
+    mesh: trimesh.Trimesh,
+    clean_rgb: np.ndarray,
+    crop_alpha: np.ndarray,
+    sample_sf3d_rgb: np.ndarray | None = None,
+    sample_pts: np.ndarray | None = None,
+    sample_nrms: np.ndarray | None = None,
+) -> dict:
+    if sample_pts is None or sample_nrms is None:
+        pts, face_ids = trimesh.sample.sample_surface(mesh, 10000)
+        pts = np.asarray(pts, dtype=np.float32)
+        nrms = np.asarray(mesh.face_normals[face_ids], dtype=np.float32)
+    else:
+        pts = sample_pts
+        nrms = sample_nrms
+
+    hc, wc = crop_alpha.shape
+    grid_sz = 128
+    fit_scale = 112.0 / max(hc, wc, 1)
+    nw = max(1, int(round(wc * fit_scale)))
+    nh = max(1, int(round(hc * fit_scale)))
+    resized = np.asarray(
+        Image.fromarray((crop_alpha > 0.5).astype(np.uint8) * 255).resize((nw, nh), Image.Resampling.NEAREST)
+    ) > 127
+    target = np.zeros((grid_sz, grid_sz), dtype=bool)
+    ox = (grid_sz - nw) // 2
+    oy = (grid_sz - nh) // 2
+    target[oy : oy + nh, ox : ox + nw] = resized
+
+    def eval_iou(az_d: float, el_d: float, rl_d: float, dist_d: float, sc: float = 1.0, sx: float = 0.0, sy: float = 0.0):
+        x_p, y_p, _, cam_dir = project_points_camera(pts, az_d, el_d, rl_d, dist_d)
+        xmin, xmax = float(x_p.min()), float(x_p.max())
+        ymin, ymax = float(y_p.min()), float(y_p.max())
+        span = max(xmax - xmin, ymax - ymin, 1e-4)
+        cx = 0.5 * (xmin + xmax)
+        cy = 0.5 * (ymin + ymax)
+        px = np.clip(np.round(((x_p - cx) / span * sc + sx) * 112.0 + 64.0).astype(np.int32), 0, grid_sz - 1)
+        py = np.clip(np.round((-(y_p - cy) / span * sc + sy) * 112.0 + 64.0).astype(np.int32), 0, grid_sz - 1)
+        proj = np.zeros((grid_sz, grid_sz), dtype=bool)
+        proj[py, px] = True
+        proj = binary_fill_holes(binary_dilation(proj, iterations=1))
+        inter = int(np.logical_and(proj, target).sum())
+        union = int(np.logical_or(proj, target).sum())
+        iou = float(inter) / max(union, 1)
+        return iou, x_p, y_p, cx, cy, span, cam_dir
+
+    candidates = []
+    for az in range(0, 360, 15):
+        for el in range(-15, 65, 10):
+            for dist in (0.0, 5.0, 8.0):
+                iou, _, _, _, _, _, _ = eval_iou(float(az), float(el), 0.0, dist)
+                candidates.append((iou, float(az), float(el), 0.0, dist))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    pool = list(candidates[:6])
+    seen = {(c[1], c[2], c[4]) for c in pool}
+    for iou, az, el, rl, dist in candidates[:4]:
+        opp_az = (az + 180.0) % 360.0
+        for opp_el in (el, max(10.0, abs(el))):
+            if (opp_az, opp_el, dist) not in seen:
+                opp_iou, _, _, _, _, _, _ = eval_iou(opp_az, opp_el, rl, dist)
+                pool.append((opp_iou, opp_az, opp_el, rl, dist))
+                seen.add((opp_az, opp_el, dist))
+
+    best_combined = -1.0
+    best_pose = (pool[0][1], pool[0][2], pool[0][3], pool[0][4])
+    for iou, az, el, rl, dist in pool:
+        color_corr = 0.0
+        if sample_sf3d_rgb is not None and len(sample_sf3d_rgb) == len(pts):
+            _, x_p, y_p, cx, cy, span, cam_dir = eval_iou(az, el, rl, dist)
+            vis = np.sum(nrms * cam_dir, axis=1) > 0.2
+            if int(vis.sum()) >= 32:
+                u = np.clip(((x_p[vis] - cx) / span) * max(hc, wc) + 0.5 * wc, 0.0, wc - 1.0)
+                v = np.clip((-(y_p[vis] - cy) / span) * max(hc, wc) + 0.5 * hc, 0.0, hc - 1.0)
+                ph = np.stack(
+                    [
+                        map_coordinates(clean_rgb[:, :, ch], [v, u], order=1, mode="nearest")
+                        for ch in range(3)
+                    ],
+                    axis=1,
+                )
+                sf = sample_sf3d_rgb[vis]
+                ph_c = ph - ph.mean(axis=0, keepdims=True)
+                sf_c = sf - sf.mean(axis=0, keepdims=True)
+                denom = float(np.sqrt((ph_c ** 2).sum() * (sf_c ** 2).sum()))
+                if denom > 1e-6:
+                    color_corr = float((ph_c * sf_c).sum() / denom)
+        combined = iou + 0.08 * color_corr
+        if combined > best_combined:
+            best_combined = combined
+            best_pose = (az, el, rl, dist)
+
+    az0, el0, rl0, d0 = best_pose
+    best_iou = eval_iou(az0, el0, rl0, d0)[0]
+    for step in (5.0, 2.0, 1.0):
+        improved = True
+        while improved:
+            improved = False
+            for daz in (-step, 0.0, step):
+                for del_ in (-step, 0.0, step):
+                    for drl in (-step, 0.0, step):
+                        if daz == 0.0 and del_ == 0.0 and drl == 0.0:
+                            continue
+                        dd_opts = (0.0, -1.2, 1.2) if step == 5.0 else (0.0,)
+                        for dd in dd_opts:
+                            nd = max(0.0, d0 + dd) if d0 > 0.0 else 0.0
+                            naz = (az0 + daz) % 360.0
+                            nel = float(np.clip(el0 + del_, -80.0, 80.0))
+                            nrl = float(np.clip(rl0 + drl, -30.0, 30.0))
+                            s = eval_iou(naz, nel, nrl, nd)[0]
+                            if s > best_iou + 1e-4:
+                                best_iou = s
+                                az0, el0, rl0, d0 = naz, nel, nrl, nd
+                                improved = True
+
+    sc0, sx0, sy0 = 1.0, 0.0, 0.0
+    for step in (0.02, 0.01):
+        improved = True
+        while improved:
+            improved = False
+            for dsc in (-step, 0.0, step):
+                for dsx in (-step, 0.0, step):
+                    for dsy in (-step, 0.0, step):
+                        if dsc == 0.0 and dsx == 0.0 and dsy == 0.0:
+                            continue
+                        nsc = float(np.clip(sc0 + dsc, 0.90, 1.12))
+                        nsx = float(np.clip(sx0 + dsx, -0.08, 0.08))
+                        nsy = float(np.clip(sy0 + dsy, -0.08, 0.08))
+                        s = eval_iou(az0, el0, rl0, d0, nsc, nsx, nsy)[0]
+                        if s > best_iou + 1e-4:
+                            best_iou = s
+                            sc0, sx0, sy0 = nsc, nsx, nsy
+                            improved = True
+
+    best_iou, _, _, cx, cy, span, _ = eval_iou(az0, el0, rl0, d0, sc0, sx0, sy0)
+    return {
+        "iou": best_iou,
+        "az": az0,
+        "el": el0,
+        "roll": rl0,
+        "dist": d0,
+        "cx": cx,
+        "cy": cy,
+        "span": span,
+        "scale_mul": sc0,
+        "shift_x": sx0,
+        "shift_y": sy0,
+    }
+
+
+def detect_symmetry_plane(vertices: np.ndarray) -> tuple[int, float] | None:
+    if len(vertices) < 16:
+        return None
+    idx = np.linspace(0, len(vertices) - 1, min(2500, len(vertices)), dtype=np.int32)
+    pts = vertices[idx].astype(np.float32)
+    bmin = pts.min(axis=0)
+    bmax = pts.max(axis=0)
+    center = 0.5 * (bmin + bmax)
+    ext = float(max((bmax - bmin).max(), 1e-4))
+    tree = cKDTree(pts)
+    best_axis = None
+    best_err = float("inf")
+    for axis in (0, 2):
+        mirrored = pts.copy()
+        mirrored[:, axis] = 2.0 * center[axis] - mirrored[:, axis]
+        dists, _ = tree.query(mirrored, k=1, workers=-1)
+        norm_err = float(dists.mean()) / ext
+        if norm_err < best_err:
+            best_err = norm_err
+            best_axis = axis
+    if best_axis is not None and best_err < 0.04:
+        return best_axis, float(center[best_axis])
+    return None
+
+
+def project_photo_onto_uv_pixels(
+    mesh: trimesh.Trimesh,
+    gb_world_pos: np.ndarray,
+    gb_world_nrm: np.ndarray,
+    sf3d_albedo: np.ndarray,
+    source_rgba: Image.Image,
+    sample_pts: np.ndarray | None = None,
+    sample_nrms: np.ndarray | None = None,
+    sample_sf3d_rgb: np.ndarray | None = None,
+) -> tuple[np.ndarray, float, float, bool]:
+    clean_rgb, crop_alpha, dist_in = prepare_projection_source(source_rgba)
+    cam = fit_camera_to_rgba(
+        mesh,
+        clean_rgb,
+        crop_alpha,
+        sample_sf3d_rgb=sample_sf3d_rgb,
+        sample_pts=sample_pts,
+        sample_nrms=sample_nrms,
+    )
+    if cam["iou"] < 0.72:
+        return calibrate_albedo_to_source(sf3d_albedo, source_rgba), cam["iou"], 0.0, False
+
+    hc, wc = crop_alpha.shape
+    max_hw = float(max(hc, wc, 1))
+    zb_res = 384
+    z_pts, _ = trimesh.sample.sample_surface(mesh, 240000)
+    z_pts = np.asarray(z_pts, dtype=np.float32)
+    zx_p, zy_p, zz_cam, _ = project_points_camera(z_pts, cam["az"], cam["el"], cam["roll"], cam["dist"])
+    zu = ((zx_p - cam["cx"]) / cam["span"] * cam["scale_mul"] + cam["shift_x"]) * max_hw + 0.5 * wc
+    zv = (-(zy_p - cam["cy"]) / cam["span"] * cam["scale_mul"] + cam["shift_y"]) * max_hw + 0.5 * hc
+    zpx = np.clip(np.round(zu * (zb_res - 1) / max(wc - 1, 1)).astype(np.int32), 0, zb_res - 1)
+    zpy = np.clip(np.round(zv * (zb_res - 1) / max(hc - 1, 1)).astype(np.int32), 0, zb_res - 1)
+    zbuf = np.full((zb_res, zb_res), -1e9, dtype=np.float32)
+    np.maximum.at(zbuf, (zpy, zpx), zz_cam)
+    zbuf = maximum_filter(zbuf, size=3)
+
+    mesh_ext = float(max(mesh.extents.max(), 1e-4))
+    z_tol = 0.045 * mesh_ext
+
+    def eval_projection(pts_w: np.ndarray, nrms_w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        x_p, y_p, z_cam, cam_dir = project_points_camera(pts_w, cam["az"], cam["el"], cam["roll"], cam["dist"])
+        u = ((x_p - cam["cx"]) / cam["span"] * cam["scale_mul"] + cam["shift_x"]) * max_hw + 0.5 * wc
+        v = (-(y_p - cam["cy"]) / cam["span"] * cam["scale_mul"] + cam["shift_y"]) * max_hw + 0.5 * hc
+        in_bounds = (u >= 0.0) & (u <= wc - 1.0) & (v >= 0.0) & (v <= hc - 1.0)
+        u_c = np.clip(u, 0.0, wc - 1.0)
+        v_c = np.clip(v, 0.0, hc - 1.0)
+        px_i = np.clip(np.round(u_c * (zb_res - 1) / max(wc - 1, 1)).astype(np.int32), 0, zb_res - 1)
+        py_i = np.clip(np.round(v_c * (zb_res - 1) / max(hc - 1, 1)).astype(np.int32), 0, zb_res - 1)
+        z_vis = in_bounds & (z_cam >= (zbuf[py_i, px_i] - z_tol))
+        if cam["dist"] > 0.0:
+            view_vecs = cam_dir[None, :] * cam["dist"] - pts_w
+            view_norms = np.linalg.norm(view_vecs, axis=1, keepdims=True)
+            view_vecs = view_vecs / np.maximum(view_norms, 1e-6)
+            facing = np.sum(nrms_w * view_vecs, axis=1)
+        else:
+            facing = np.sum(nrms_w * cam_dir[None, :], axis=1)
+
+        edge_dist = map_coordinates(dist_in, [v_c, u_c], order=1, mode="constant", cval=0.0)
+        photo_rgb = np.stack(
+            [map_coordinates(clean_rgb[:, :, ch], [v_c, u_c], order=1, mode="nearest") for ch in range(3)],
+            axis=1,
+        ).astype(np.float32)
+
+        w_face = np.clip((facing - 0.18) / 0.42, 0.0, 1.0)
+        w_edge = np.clip((edge_dist - 1.0) / 5.0, 0.0, 1.0)
+        weight = (w_face * w_edge * z_vis.astype(np.float32)).astype(np.float32)
+        return photo_rgb, weight
+
+    photo_rgb, w_photo = eval_projection(gb_world_pos, gb_world_nrm)
+    sym = detect_symmetry_plane(np.asarray(mesh.vertices, dtype=np.float32))
+    w_final = w_photo.copy()
+    if sym is not None:
+        sym_axis, sym_center = sym
+        mir_pos = gb_world_pos.copy()
+        mir_pos[:, sym_axis] = 2.0 * sym_center - mir_pos[:, sym_axis]
+        mir_nrm = gb_world_nrm.copy()
+        mir_nrm[:, sym_axis] = -mir_nrm[:, sym_axis]
+        mir_rgb, w_mir = eval_projection(mir_pos, mir_nrm)
+        w_mir_eff = w_mir * 0.92
+        use_mir = np.clip((w_mir_eff - w_photo) / 0.25, 0.0, 1.0)[:, None]
+        photo_rgb = photo_rgb * (1.0 - use_mir) + mir_rgb * use_mir
+        w_final = np.maximum(w_photo, w_mir_eff)
+
+    overlap = w_final > 0.55
+    if int(overlap.sum()) >= 256:
+        ph_ov = photo_rgb[overlap]
+        sf_ov = sf3d_albedo[overlap]
+        ph_mean = ph_ov.mean(axis=0)
+        ph_std = np.maximum(ph_ov.std(axis=0), 0.03)
+        sf_mean = sf_ov.mean(axis=0)
+        sf_std = np.maximum(sf_ov.std(axis=0), 0.03)
+        scale = np.clip(ph_std / sf_std, 0.65, 1.45)
+        matched = (sf3d_albedo - sf_mean) * scale + ph_mean
+        sf3d_cal = np.clip(sf3d_albedo * 0.15 + matched * 0.85, 0.0, 1.0).astype(np.float32)
+    else:
+        sf3d_cal = calibrate_albedo_to_source(sf3d_albedo, source_rgba)
+
+    blended = np.clip(photo_rgb * w_final[:, None] + sf3d_cal * (1.0 - w_final[:, None]), 0.0, 1.0).astype(np.float32)
+    return blended, float(cam["iou"]), float((w_final > 0.3).mean()), sym is not None
+
+
+def compute_vertex_cavity_ao(mesh: trimesh.Trimesh) -> np.ndarray:
+    verts = np.asarray(mesh.vertices, dtype=np.float32)
+    v_nrms = np.asarray(mesh.vertex_normals, dtype=np.float32)
+    nrm_len = np.linalg.norm(v_nrms, axis=1, keepdims=True)
+    v_nrms = v_nrms / np.maximum(nrm_len, 1e-6)
+    edges = mesh.edges_unique
+    if len(verts) == 0 or len(edges) == 0:
+        return np.ones((len(verts),), dtype=np.float32)
+
+    cur = verts.copy()
+    for _ in range(2):
+        neighbor_sum = np.zeros_like(cur)
+        neighbor_cnt = np.zeros((len(verts), 1), dtype=np.float32)
+        np.add.at(neighbor_sum, edges[:, 0], cur[edges[:, 1]])
+        np.add.at(neighbor_sum, edges[:, 1], cur[edges[:, 0]])
+        np.add.at(neighbor_cnt, edges[:, 0], 1.0)
+        np.add.at(neighbor_cnt, edges[:, 1], 1.0)
+        cur = neighbor_sum / np.maximum(neighbor_cnt, 1.0)
+
+    edge_scale = float(max(np.median(mesh.edges_unique_length), 1e-4))
+    cavity = np.sum((cur - verts) * v_nrms, axis=1) / edge_scale
+    return np.clip(1.0 - cavity * 0.20, 0.80, 1.05).astype(np.float32)
+
+
 def bake_sf3d_triplane_onto_mesh(
     sf3d_model,
     scene_codes,
@@ -337,6 +742,7 @@ def bake_sf3d_triplane_onto_mesh(
     ref_mesh_verts: np.ndarray | None = None,
     ref_mesh_faces: np.ndarray | None = None,
     export_gltf_verts: np.ndarray | None = None,
+    source_rgba: Image.Image | None = None,
 ) -> tuple[trimesh.Trimesh, Image.Image]:
     from sf3d.models.mesh import Mesh
     from sf3d.models.utils import convert_data, dilate_fill, float32_to_uint8_np, normalize
@@ -359,9 +765,31 @@ def bake_sf3d_triplane_onto_mesh(
     welded_normals = np.asarray(welded.vertex_normals, dtype=np.float32)
     smooth_unwelded_normals = welded_normals[welded_faces].reshape(-1, 3)
 
-    surface_sampler = None
+    if export_gltf_verts is not None and len(export_gltf_verts) == len(welded_verts):
+        welded_gltf_verts = normalize_mesh_bounds(np.asarray(export_gltf_verts, dtype=np.float32), target_extent=3.6)
+    else:
+        welded_gltf_verts = np.stack(
+            [-welded_verts[:, 1], welded_verts[:, 2], -welded_verts[:, 0]], axis=1
+        ).astype(np.float32)
+        for _ in range(undo_yaw_steps % 4):
+            welded_gltf_verts = np.stack(
+                [welded_gltf_verts[:, 2], welded_gltf_verts[:, 1], -welded_gltf_verts[:, 0]], axis=1
+            ).astype(np.float32)
+        welded_gltf_verts = normalize_mesh_bounds(welded_gltf_verts, target_extent=3.6)
+
+    welded_gltf_mesh = trimesh.Trimesh(vertices=welded_gltf_verts, faces=welded_faces, process=False)
+    welded_gltf_nrms = np.asarray(welded_gltf_mesh.vertex_normals, dtype=np.float32)
+    nrm_w_len = np.linalg.norm(welded_gltf_nrms, axis=1, keepdims=True)
+    welded_gltf_nrms = (welded_gltf_nrms / np.maximum(nrm_w_len, 1e-6)).astype(np.float32)
+    vertex_ao = compute_vertex_cavity_ao(welded_gltf_mesh)
+
+    world_pos_unwelded = welded_gltf_verts[welded_faces].reshape(-1, 3)
+    world_nrm_unwelded = welded_gltf_nrms[welded_faces].reshape(-1, 3)
+    ao_unwelded = np.repeat(vertex_ao[welded_faces].reshape(-1, 1), 3, axis=1).astype(np.float32)
+
+    surface_field = None
     if ref_mesh_verts is not None and ref_mesh_faces is not None and len(ref_mesh_faces) > 0:
-        surface_sampler = build_sf3d_surface_sampler(ref_mesh_verts, ref_mesh_faces)
+        surface_field = build_sf3d_decoded_surface_field(sf3d_model, scene_codes[0], ref_mesh_verts, ref_mesh_faces)
 
     with torch.no_grad():
         v_pos_t = torch.from_numpy(welded_verts).to(sf3d_model.device, dtype=torch.float32)
@@ -382,32 +810,82 @@ def bake_sf3d_triplane_onto_mesh(
         nrm = sf3d_model.baker.interpolate(sf3d_mesh.v_nrm, rast, sf3d_mesh.t_pos_idx)
         gb_nrm = F.normalize(nrm[bake_mask], dim=-1)
 
-        if surface_sampler is not None and gb_pos.shape[0] > 0:
-            kd_tree, ref_pts, normal_weight = surface_sampler
+        wpos_t = torch.from_numpy(world_pos_unwelded).to(sf3d_model.device, dtype=torch.float32)
+        wnrm_t = torch.from_numpy(world_nrm_unwelded).to(sf3d_model.device, dtype=torch.float32)
+        wao_t = torch.from_numpy(ao_unwelded).to(sf3d_model.device, dtype=torch.float32)
+        gb_world_pos = sf3d_model.baker.interpolate(wpos_t, rast, sf3d_mesh.t_pos_idx)[bake_mask].detach().cpu().numpy().astype(np.float32)
+        gb_world_nrm = F.normalize(sf3d_model.baker.interpolate(wnrm_t, rast, sf3d_mesh.t_pos_idx)[bake_mask], dim=-1).detach().cpu().numpy().astype(np.float32)
+        gb_ao = sf3d_model.baker.interpolate(wao_t, rast, sf3d_mesh.t_pos_idx)[bake_mask][:, :1].detach().cpu().numpy().astype(np.float32)
+
+        sample_sf3d_rgb = None
+        sample_pts = None
+        sample_nrms = None
+
+        if surface_field is not None and gb_pos.shape[0] > 0:
+            kd_tree, ref_albedo, ref_perturb_nrm, normal_weight = surface_field
             q_pos_np = gb_pos.detach().cpu().numpy().astype(np.float32)
             q_nrm_np = gb_nrm.detach().cpu().numpy().astype(np.float32)
             query_6d = np.hstack([q_pos_np, q_nrm_np * normal_weight]).astype(np.float32)
-            _, nn_idx = kd_tree.query(query_6d, k=1, workers=-1)
-            query_pos = torch.from_numpy(ref_pts[nn_idx]).to(sf3d_model.device, dtype=torch.float32)
-        else:
-            query_pos = gb_pos
-
-        decoded = query_sf3d_decoder_chunked(sf3d_model, query_pos, scene_codes[0])
-        decoded["normal"] = gb_nrm
-        for k, v in global_dict.items():
-            if k.startswith("decoder_"):
-                decoded[k.replace("decoder_", "")] = v[0]
-
-        perturb_nrm = normalize(decoded["perturb_normal"])
-        if surface_sampler is not None:
+            dists, nn_idx = kd_tree.query(query_6d, k=8, workers=-1)
+            weights = 1.0 / np.square(dists + 1e-3)
+            weights = (weights / np.maximum(weights.sum(axis=1, keepdims=True), 1e-8)).astype(np.float32)
+            albedo_fg_np = (ref_albedo[nn_idx] * weights[:, :, None]).sum(axis=1).astype(np.float32)
+            pnrm_np = (ref_perturb_nrm[nn_idx] * weights[:, :, None]).sum(axis=1).astype(np.float32)
+            pnrm_np = pnrm_np / np.maximum(np.linalg.norm(pnrm_np, axis=1, keepdims=True), 1e-6)
+            perturb_nrm = torch.from_numpy(pnrm_np).to(sf3d_model.device, dtype=torch.float32)
             align_dot = (perturb_nrm * gb_nrm).sum(dim=-1, keepdim=True)
             safe_blend = torch.clamp((align_dot - 0.15) / 0.55, 0.0, 1.0)
             perturb_nrm = F.normalize(gb_nrm * (1.0 - safe_blend) + perturb_nrm * safe_blend, dim=-1)
 
+            if source_rgba is not None:
+                s_pts_w, s_fids = trimesh.sample.sample_surface(welded_gltf_mesh, 10000)
+                s_pts_w = np.asarray(s_pts_w, dtype=np.float32)
+                s_nrms_w = np.asarray(welded_gltf_mesh.face_normals[s_fids], dtype=np.float32)
+                s_bary = trimesh.triangles.points_to_barycentric(welded_gltf_mesh.triangles[s_fids], s_pts_w)
+                s_tri_pts = np.einsum("ij,ijk->ik", s_bary, welded_verts[welded_faces[s_fids]])
+                s_tri_nrms = np.einsum("ij,ijk->ik", s_bary, welded_normals[welded_faces[s_fids]])
+                s_tri_nrms = s_tri_nrms / np.maximum(np.linalg.norm(s_tri_nrms, axis=1, keepdims=True), 1e-6)
+                _, s_idx = kd_tree.query(np.hstack([s_tri_pts, s_tri_nrms * normal_weight]).astype(np.float32), k=1, workers=-1)
+                sample_sf3d_rgb = ref_albedo[s_idx]
+                sample_pts = s_pts_w
+                sample_nrms = s_nrms_w
+
+            metallic_val = 0.45
+            roughness_val = 0.50
+            if "decoder_metallic" in global_dict:
+                metallic_val = float(global_dict["decoder_metallic"][0].squeeze().cpu().item())
+            if "decoder_roughness" in global_dict:
+                roughness_val = float(global_dict["decoder_roughness"][0].squeeze().cpu().item())
+        else:
+            decoded = query_sf3d_decoder_chunked(sf3d_model, gb_pos, scene_codes[0])
+            decoded["normal"] = gb_nrm
+            for k, v in global_dict.items():
+                if k.startswith("decoder_"):
+                    decoded[k.replace("decoder_", "")] = v[0]
+            perturb_nrm = normalize(decoded["perturb_normal"])
+            albedo_fg_np = decoded["features"].clamp(0.0, 1.0).detach().cpu().numpy().astype(np.float32)
+            metallic_val = float(decoded["metallic"].squeeze().cpu().item())
+            roughness_val = float(decoded["roughness"].squeeze().cpu().item())
+
+        if source_rgba is not None and len(albedo_fg_np) > 0:
+            albedo_fg_np, _, _, _ = project_photo_onto_uv_pixels(
+                welded_gltf_mesh,
+                gb_world_pos,
+                gb_world_nrm,
+                albedo_fg_np,
+                source_rgba,
+                sample_pts=sample_pts,
+                sample_nrms=sample_nrms,
+                sample_sf3d_rgb=sample_sf3d_rgb,
+            )
+
+        if len(albedo_fg_np) > 0:
+            albedo_fg_np = np.clip(albedo_fg_np * gb_ao, 0.0, 1.0).astype(np.float32)
+
+        albedo_fg = torch.from_numpy(albedo_fg_np).to(device=sf3d_model.device, dtype=torch.float32)
+
         mat_out = {
-            "albedo": decoded["features"].clamp(0.0, 1.0),
-            "roughness": decoded["roughness"],
-            "metallic": decoded["metallic"],
+            "albedo": albedo_fg,
             "normal": perturb_nrm,
             "bump": None,
         }
@@ -415,29 +893,26 @@ def bake_sf3d_triplane_onto_mesh(
         for k, v in list(mat_out.items()):
             if v is None:
                 continue
-            if v.shape[0] == 1:
-                mat_out[k] = v[0]
+            f = torch.zeros(
+                bake_resolution,
+                bake_resolution,
+                v.shape[-1],
+                dtype=v.dtype,
+                device=v.device,
+            )
+            if k == "normal":
+                tng = sf3d_model.baker.interpolate(sf3d_mesh.v_tng, rast, sf3d_mesh.t_pos_idx)
+                gb_tng = F.normalize(tng[bake_mask], dim=-1)
+                gb_btng = F.normalize(torch.cross(gb_nrm, gb_tng, dim=-1), dim=-1)
+                normal = F.normalize(mat_out["normal"], dim=-1)
+                tangent_matrix = torch.stack([gb_tng, gb_btng, gb_nrm], dim=-1)
+                normal_tangent = torch.bmm(tangent_matrix.transpose(1, 2), normal.unsqueeze(-1)).squeeze(-1)
+                normal_tangent = (normal_tangent * 0.5 + 0.5).clamp(0, 1)
+                f[bake_mask] = normal_tangent.view(-1, 3)
+                mat_out["bump"] = f
             else:
-                f = torch.zeros(
-                    bake_resolution,
-                    bake_resolution,
-                    v.shape[-1],
-                    dtype=v.dtype,
-                    device=v.device,
-                )
-                if k == "normal":
-                    tng = sf3d_model.baker.interpolate(sf3d_mesh.v_tng, rast, sf3d_mesh.t_pos_idx)
-                    gb_tng = F.normalize(tng[bake_mask], dim=-1)
-                    gb_btng = F.normalize(torch.cross(gb_nrm, gb_tng, dim=-1), dim=-1)
-                    normal = F.normalize(mat_out["normal"], dim=-1)
-                    tangent_matrix = torch.stack([gb_tng, gb_btng, gb_nrm], dim=-1)
-                    normal_tangent = torch.bmm(tangent_matrix.transpose(1, 2), normal.unsqueeze(-1)).squeeze(-1)
-                    normal_tangent = (normal_tangent * 0.5 + 0.5).clamp(0, 1)
-                    f[bake_mask] = normal_tangent.view(-1, 3)
-                    mat_out["bump"] = f
-                else:
-                    f[bake_mask] = v.view(-1, v.shape[-1])
-                    mat_out[k] = f
+                f[bake_mask] = v.view(-1, v.shape[-1])
+                mat_out[k] = f
 
         def uv_padding(arr):
             if arr.ndim == 1:
@@ -453,14 +928,12 @@ def bake_sf3d_triplane_onto_mesh(
                 .contiguous()
             )
 
-        verts_tri = convert_data(sf3d_mesh.v_pos).astype(np.float32)
-        nrms_tri = convert_data(sf3d_mesh.v_nrm).astype(np.float32)
         faces_unwelded = convert_data(sf3d_mesh.t_pos_idx).astype(np.int32)
         uvs_np = convert_data(sf3d_mesh.v_tex).astype(np.float32)
 
         albedo_img = Image.fromarray(float32_to_uint8_np(convert_data(uv_padding(mat_out["albedo"])))).convert("RGB")
-        metallic = float(mat_out["metallic"].squeeze().cpu().item())
-        roughness = float(mat_out["roughness"].squeeze().cpu().item())
+        metallic = metallic_val
+        roughness = roughness_val
 
         bump_img = None
         if mat_out.get("bump") is not None:
@@ -479,32 +952,14 @@ def bake_sf3d_triplane_onto_mesh(
     if torch.backends.mps.is_available():
         torch.mps.empty_cache()
 
-    if export_gltf_verts is not None and len(export_gltf_verts) == len(welded_verts):
-        orig_mesh = trimesh.Trimesh(
-            vertices=np.asarray(export_gltf_verts, dtype=np.float32),
-            faces=welded_faces,
-            process=False,
-        )
-        orig_normals = np.asarray(orig_mesh.vertex_normals, dtype=np.float32)
-        verts_gltf = np.asarray(export_gltf_verts, dtype=np.float32)[welded_faces].reshape(-1, 3)
-        normals_gltf = orig_normals[welded_faces].reshape(-1, 3)
-    else:
-        verts_gltf = np.stack([-verts_tri[:, 1], verts_tri[:, 2], -verts_tri[:, 0]], axis=1).astype(np.float32)
-        normals_gltf = np.stack([-nrms_tri[:, 1], nrms_tri[:, 2], -nrms_tri[:, 0]], axis=1).astype(np.float32)
-
-        for _ in range(undo_yaw_steps % 4):
-            verts_gltf = np.stack([verts_gltf[:, 2], verts_gltf[:, 1], -verts_gltf[:, 0]], axis=1).astype(np.float32)
-            normals_gltf = np.stack([normals_gltf[:, 2], normals_gltf[:, 1], -normals_gltf[:, 0]], axis=1).astype(np.float32)
-
-    norms_len = np.linalg.norm(normals_gltf, axis=1, keepdims=True)
-    normals_gltf = normals_gltf / np.maximum(norms_len, 1e-6)
-    verts_gltf = normalize_mesh_bounds(verts_gltf, target_extent=3.6)
+    verts_gltf = world_pos_unwelded.astype(np.float32)
+    normals_gltf = world_nrm_unwelded.astype(np.float32)
 
     material = trimesh.visual.material.PBRMaterial(
         baseColorTexture=albedo_img,
         normalTexture=bump_img,
-        metallicFactor=max(0.2, min(0.85, metallic)),
-        roughnessFactor=max(0.25, min(0.75, roughness)),
+        metallicFactor=max(0.15, min(0.62, metallic)),
+        roughnessFactor=max(0.38, min(0.78, roughness)),
         doubleSided=True,
     )
     out_mesh = trimesh.Trimesh(
@@ -580,6 +1035,7 @@ def generate_sf3d_mesh_and_texture(
         bake_resolution=bake_resolution,
         ref_mesh_verts=raw_verts,
         ref_mesh_faces=raw_faces,
+        source_rgba=rgba_image,
     )
 
 
@@ -613,10 +1069,6 @@ def normalize_mesh_bounds(vertices: np.ndarray, target_extent: float = 3.6) -> n
 
 def simplify_mesh(vertices: np.ndarray, faces: np.ndarray, target_faces: int) -> tuple[np.ndarray, np.ndarray]:
     pre_mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=True)
-    try:
-        trimesh.smoothing.filter_taubin(pre_mesh, lamb=0.5, nu=-0.53, iterations=8)
-    except Exception:
-        pass
     v_arr = np.asarray(pre_mesh.vertices, dtype=np.float32)
     f_arr = np.asarray(pre_mesh.faces, dtype=np.int32)
     if len(f_arr) > target_faces:
@@ -634,10 +1086,6 @@ def simplify_mesh(vertices: np.ndarray, faces: np.ndarray, target_faces: int) ->
             faces=np.asarray(dec_faces, dtype=np.int32),
             process=True,
         )
-        try:
-            trimesh.smoothing.filter_taubin(post_mesh, lamb=0.45, nu=-0.48, iterations=3)
-        except Exception:
-            pass
         return np.asarray(post_mesh.vertices, dtype=np.float32), np.asarray(post_mesh.faces, dtype=np.int32)
     return v_arr, f_arr
 
@@ -914,10 +1362,35 @@ def apply_baked_texture(mesh: trimesh.Trimesh, rgba_image: Image.Image) -> tuple
     return out_mesh, albedo
 
 
+SPACECRAFT_RE = re.compile(
+    r"\b(spaceship|starship|spacecraft|cruiser|battlecruiser|starfighter|fighter|interceptor|freighter|battleship|destroyer|bomber|warship|corvette|frigate|uzay\s*gemi\w*|savaş\s*gemi\w*|kruvazör\w*)\b",
+    re.IGNORECASE,
+)
+TEXTURE_RE = re.compile(
+    r"\b(seamless|tileable|equirectangular|albedo\s*map|surface\s*texture\s*map|planet\s*map)\b",
+    re.IGNORECASE,
+)
+ANATOMY_RE = re.compile(r"(rear\s+stern|rear\s+tail|facing\s+backward|tucked\s+at\s+the\s+back)", re.IGNORECASE)
+
+
+def enforce_vehicle_anatomy_prompt(prompt: str, enabled: bool = True) -> str:
+    if not enabled:
+        return prompt
+    if not SPACECRAFT_RE.search(prompt) or TEXTURE_RE.search(prompt) or ANATOMY_RE.search(prompt):
+        return prompt
+    suffix = (
+        ", front-left 3/4 isometric view, sharp armored nose bow and forward-facing cockpit at the front, "
+        "propulsion engines strictly mounted at the rear tail stern facing backward away from the nose, "
+        "realistic aerospace engineering, bilateral symmetry"
+    )
+    return f"{prompt}{suffix}"[:2000]
+
+
 def generate_2d_image(body: dict) -> dict:
     prompt = str(body.get("prompt", "")).strip()[:2000]
     if not prompt:
         raise ValueError("Write a prompt first.")
+    effective_prompt = enforce_vehicle_anatomy_prompt(prompt, bool(body.get("anatomy_guard", True)))
     w = int(body.get("width", 512))
     h = int(body.get("height", 512))
     if not (256 <= w <= 2048 and 256 <= h <= 2048 and w % 64 == 0 and h % 64 == 0):
@@ -935,7 +1408,7 @@ def generate_2d_image(body: dict) -> dict:
         if check_sd_server():
             req = json.dumps(
                 {
-                    "prompt": prompt,
+                    "prompt": effective_prompt,
                     "width": w,
                     "height": h,
                     "steps": steps,
@@ -953,7 +1426,7 @@ def generate_2d_image(body: dict) -> dict:
         else:
             pipe = get_zimage_pipeline()
             image = pipe(
-                prompt=prompt,
+                prompt=effective_prompt,
                 height=h,
                 width=w,
                 num_inference_steps=max(2, steps + 1),
@@ -1114,6 +1587,7 @@ def generate_3d_mesh(body: dict) -> dict:
                     ref_mesh_verts=ref_verts,
                     ref_mesh_faces=ref_faces,
                     export_gltf_verts=hy_gltf_verts,
+                    source_rgba=rgba_image,
                 )
                 engine_label = "Hunyuan3D-2mini + SF3D AI Paint"
             else:
@@ -1214,6 +1688,57 @@ def list_samples() -> list[dict]:
         if p.is_file() and SAFE_NAME.match(p.name):
             items.append({"name": p.name, "label": p.stem, "url": f"/samples/{p.name}"})
     return items
+
+
+def delete_output_item(body: dict) -> dict:
+    item_id = str(body.get("id", "")).strip()
+    if not item_id or ".." in item_id or not SAFE_ID.match(item_id):
+        raise ValueError("Invalid asset id.")
+
+    candidates = {
+        f"{item_id}.json",
+        f"{item_id}.png",
+        f"{item_id}.glb",
+        f"{item_id}.obj",
+        f"{item_id}.rgba.png",
+        f"{item_id}.texture.png",
+        f"{item_id}.source.png",
+    }
+    json_path = OUT / f"{item_id}.json"
+    if json_path.is_file():
+        try:
+            data = json.loads(json_path.read_text())
+            name = str(data.get("name", "")).strip()
+            if name and SAFE_NAME.match(name):
+                candidates.add(name)
+            for key in ("glb_url", "obj_url", "rgba_image_url", "texture_url", "url"):
+                val = str(data.get(key, "")).strip()
+                if val.startswith("/outputs/"):
+                    fname = val[len("/outputs/") :]
+                    if SAFE_NAME.match(fname):
+                        candidates.add(fname)
+            src_val = str(data.get("source_image_url", "")).strip()
+            if src_val == f"/outputs/{item_id}.source.png":
+                candidates.add(f"{item_id}.source.png")
+        except (OSError, ValueError):
+            pass
+
+    deleted = []
+    for fname in sorted(candidates):
+        target = OUT / fname
+        if target.is_file():
+            target.unlink()
+            deleted.append(fname)
+    return {"success": True, "id": item_id, "deleted": deleted}
+
+
+def clear_outputs() -> dict:
+    deleted_count = 0
+    for item in OUT.iterdir():
+        if item.is_file():
+            item.unlink()
+            deleted_count += 1
+    return {"success": True, "deleted_count": deleted_count}
 
 
 def list_history(limit: int = 80) -> list[dict]:
@@ -1317,6 +1842,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, generate_text_to_3d(body))
             if path == "/api/export-to-ogame":
                 return self.json(200, export_to_ogame(body))
+            if path == "/api/delete":
+                return self.json(200, delete_output_item(body))
+            if path == "/api/clear-outputs":
+                return self.json(200, clear_outputs())
             return self.send(404, b"not found", "text/plain")
         except ValueError as e:
             self.json(400, {"error": str(e)})

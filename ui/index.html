@@ -30,6 +30,7 @@
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
   body { display: flex; flex-direction: column; overflow: hidden; }
   header {
@@ -240,8 +241,9 @@
     display: none;
     align-items: center;
     justify-content: center;
-    gap: 24px;
+    gap: 18px;
     padding: 68px 24px 24px;
+    overflow: auto;
     background: rgba(8, 11, 18, 0.92);
     z-index: 5;
   }
@@ -251,14 +253,17 @@
     border: 1px solid var(--border);
     border-radius: 14px;
     padding: 12px;
-    max-width: 44%;
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: 380px;
+    width: 100%;
     max-height: 100%;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
   }
-  .inspect-card img { max-width: 100%; max-height: 320px; border-radius: 8px; object-fit: contain; background: repeating-conic-gradient(#161e2e 0% 25%, #0e1420 0% 50%) 50% / 16px 16px; }
+  .inspect-card img { width: 100%; height: 290px; border-radius: 8px; object-fit: contain; background: repeating-conic-gradient(#161e2e 0% 25%, #0e1420 0% 50%) 50% / 16px 16px; display: block; }
   .pip-preview {
     position: absolute;
     bottom: 66px;
@@ -316,6 +321,10 @@
   }
   .btn-sm:hover { border-color: var(--cyan); color: var(--cyan); }
   .btn-deploy { border-color: rgba(0, 245, 212, 0.45); color: var(--teal); background: rgba(0, 245, 212, 0.1); }
+  .btn-rerender { border-color: rgba(0, 229, 255, 0.45); color: var(--cyan); background: rgba(0, 229, 255, 0.1); }
+  .btn-rerender:hover { border-color: var(--cyan); color: #fff; background: rgba(0, 229, 255, 0.22); }
+  .btn-danger { border-color: rgba(244, 63, 94, 0.45); color: var(--red); background: rgba(244, 63, 94, 0.1); }
+  .btn-danger:hover { border-color: var(--red); color: #fff; background: rgba(244, 63, 94, 0.22); }
   .history-pane {
     background: var(--panel);
     border-top: 1px solid var(--border);
@@ -380,6 +389,34 @@
     border: 1px solid var(--border-bright);
   }
   .hist-badge.badge-2d { color: var(--amber); border-color: rgba(245, 158, 11, 0.45); }
+  .hist-actions {
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    display: flex;
+    gap: 4px;
+    opacity: 0;
+    transition: 0.15s;
+    z-index: 2;
+  }
+  .hist-card:hover .hist-actions, .hist-card.active .hist-actions { opacity: 1; }
+  .hist-act-btn {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    border: 1px solid var(--border-bright);
+    background: rgba(8, 11, 18, 0.88);
+    color: var(--text);
+    font-size: 11px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .hist-act-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+  .hist-act-btn.del:hover { border-color: var(--red); color: var(--red); }
   .hist-title {
     width: 100%;
     min-width: 0;
@@ -480,8 +517,8 @@
         <div>
           <div class="section-label">Steps</div>
           <select id="steps-3d">
-            <option value="5" selected>5 (Turbo ~3s)</option>
-            <option value="10">10 (Balanced)</option>
+            <option value="5">5 (Turbo ~3s)</option>
+            <option value="10" selected>10 (Balanced)</option>
             <option value="20">20 (High Detail)</option>
           </select>
         </div>
@@ -489,16 +526,16 @@
           <div class="section-label">Octree Grid</div>
           <select id="octree-res">
             <option value="192">192 (Fast)</option>
-            <option value="256" selected>256 (Standard)</option>
-            <option value="320">320 (Fine)</option>
+            <option value="256">256 (Standard)</option>
+            <option value="320" selected>320 (Fine)</option>
           </select>
         </div>
         <div>
           <div class="section-label">Target Faces</div>
           <select id="target-faces">
             <option value="1500">1,500 (Low-Poly)</option>
-            <option value="6000" selected>6,000 (Game Ready)</option>
-            <option value="15000">15,000 (High Poly)</option>
+            <option value="6000">6,000 (Game Ready)</option>
+            <option value="15000" selected>15,000 (High Poly)</option>
             <option value="30000">30,000 (Ultra)</option>
           </select>
         </div>
@@ -543,6 +580,10 @@
         <div class="section-label">Seed</div>
         <input type="text" id="seed-2d" placeholder="Random">
       </div>
+      <label class="toggle-row">
+        <span>Aerospace anatomy guard (front bow / rear engines)</span>
+        <input type="checkbox" id="anatomy-guard" checked>
+      </label>
     </div>
 
     <button class="btn-primary" id="generate-btn" type="button">Generate 3D Mesh (.GLB)</button>
@@ -611,6 +652,8 @@
         <a id="dl-glb" class="btn-sm" href="#" hidden download>Download .GLB</a>
         <a id="dl-obj" class="btn-sm" href="#" hidden download>Download .OBJ</a>
         <a id="dl-png" class="btn-sm" href="#" hidden download>Download .PNG</a>
+        <button type="button" id="btn-rerender" class="btn-sm btn-rerender" hidden>Re-render</button>
+        <button type="button" id="btn-delete-active" class="btn-sm btn-danger" hidden>Delete</button>
         <select id="ogame-ship-select" style="width:130px;padding:5px 7px;font-size:11px;" hidden></select>
         <button type="button" id="btn-deploy-ogame" class="btn-sm btn-deploy" hidden>Deploy to OGame</button>
       </div>
@@ -620,10 +663,13 @@
   <section class="history-pane">
     <div class="history-header">
       <span class="section-label" style="margin:0;">Render Gallery &amp; Generated Assets</span>
-      <div class="tool-group" id="history-filter">
-        <button type="button" class="tool-btn active" data-filter="all">All</button>
-        <button type="button" class="tool-btn" data-filter="3d">3D (.GLB)</button>
-        <button type="button" class="tool-btn" data-filter="2d">2D (.PNG)</button>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <div class="tool-group" id="history-filter">
+          <button type="button" class="tool-btn active" data-filter="all">All</button>
+          <button type="button" class="tool-btn" data-filter="3d">3D (.GLB)</button>
+          <button type="button" class="tool-btn" data-filter="2d">2D (.PNG)</button>
+        </div>
+        <button type="button" id="btn-clear-all" class="btn-sm btn-danger">Clear All</button>
       </div>
     </div>
     <div class="history-strip" id="history-strip"></div>
@@ -666,7 +712,7 @@ const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(container.clientWidth, Math.max(1, container.clientHeight));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.25;
+renderer.toneMappingExposure = 0.98;
 container.appendChild(renderer.domElement);
 
 const pmrem = new THREE.PMREMGenerator(renderer);
@@ -678,20 +724,20 @@ controls.dampingFactor = 0.06;
 controls.autoRotate = true;
 controls.autoRotateSpeed = 1.6;
 
-const hemiLight = new THREE.HemisphereLight(0xe2e8f0, 0x1e293b, 1.35);
+const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.55);
 scene.add(hemiLight);
-const ambientLight = new THREE.AmbientLight(0xe2e8f0, 0.8);
+const ambientLight = new THREE.AmbientLight(0xe2e8f0, 0.25);
 scene.add(ambientLight);
-const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.55);
 keyLight.position.set(5, 8, 6);
 scene.add(keyLight);
-const fillLight = new THREE.DirectionalLight(0x38bdf8, 1.25);
+const fillLight = new THREE.DirectionalLight(0x94a3b8, 0.45);
 fillLight.position.set(-6, 3, -5);
 scene.add(fillLight);
-const rimLight = new THREE.DirectionalLight(0xa855f7, 1.0);
+const rimLight = new THREE.DirectionalLight(0x7dd3fc, 0.5);
 rimLight.position.set(0, -4, -6);
 scene.add(rimLight);
-const camLight = new THREE.DirectionalLight(0xf8fafc, 1.4);
+const camLight = new THREE.DirectionalLight(0xf8fafc, 0.35);
 camLight.position.set(0, 1, 2);
 camera.add(camLight);
 scene.add(camera);
@@ -807,9 +853,9 @@ function createMaterialForMesh(mesh) {
     const matOpts = {
       map: baked,
       color: 0xffffff,
-      metalness: mesh?.userData?.bakedMetalness ?? 0.48,
-      roughness: mesh?.userData?.bakedRoughness ?? 0.36,
-      envMapIntensity: 1.45,
+      metalness: Math.min(0.62, mesh?.userData?.bakedMetalness ?? 0.38),
+      roughness: Math.max(0.38, mesh?.userData?.bakedRoughness ?? 0.48),
+      envMapIntensity: 0.75,
       wireframe: state.wireframe,
       side: THREE.DoubleSide,
     };
@@ -1133,6 +1179,34 @@ function setViewMode(view) {
   $('#viewport-2d').classList.toggle('visible', view === '2d');
 }
 
+function clearActiveSelection() {
+  state.activeItem = null;
+  clearModel();
+  $('#card-source').hidden = true;
+  $('#card-rgba').hidden = true;
+  $('#card-texture').hidden = true;
+  $('#pip-preview').hidden = true;
+  $('#btn-convert-2d-to-3d').hidden = true;
+  $('#inspect-source-img').removeAttribute('src');
+  $('#pip-source').removeAttribute('src');
+  $('#inspect-rgba-img').removeAttribute('src');
+  $('#pip-rgba').removeAttribute('src');
+  $('#pip-rgba').hidden = true;
+  $('#inspect-tex-img').removeAttribute('src');
+  $('#pip-texture').removeAttribute('src');
+  $('#pip-texture').hidden = true;
+  $('#dl-glb').hidden = true;
+  $('#dl-obj').hidden = true;
+  $('#dl-png').hidden = true;
+  $('#btn-rerender').hidden = true;
+  $('#btn-delete-active').hidden = true;
+  $('#ogame-ship-select').hidden = true;
+  $('#btn-deploy-ogame').hidden = true;
+  setViewMode('3d');
+  $('#telemetry-stats').innerHTML = '<span>Select or generate an asset to inspect 3D telemetry</span>';
+  renderHistory();
+}
+
 function selectActiveItem(item) {
   state.activeItem = item;
   const has3d = Boolean(item.glb_url);
@@ -1149,6 +1223,9 @@ function selectActiveItem(item) {
   } else {
     $('#card-source').hidden = true;
     $('#pip-preview').hidden = true;
+    $('#btn-convert-2d-to-3d').hidden = true;
+    $('#inspect-source-img').removeAttribute('src');
+    $('#pip-source').removeAttribute('src');
   }
 
   if (rgbaImg) {
@@ -1159,6 +1236,8 @@ function selectActiveItem(item) {
   } else {
     $('#card-rgba').hidden = true;
     $('#pip-rgba').hidden = true;
+    $('#inspect-rgba-img').removeAttribute('src');
+    $('#pip-rgba').removeAttribute('src');
   }
 
   if (texImg) {
@@ -1169,6 +1248,8 @@ function selectActiveItem(item) {
   } else {
     $('#card-texture').hidden = true;
     $('#pip-texture').hidden = true;
+    $('#inspect-tex-img').removeAttribute('src');
+    $('#pip-texture').removeAttribute('src');
   }
 
   $('#dl-glb').hidden = !item.glb_url;
@@ -1181,6 +1262,8 @@ function selectActiveItem(item) {
   $('#dl-png').hidden = !pngHref;
   if (pngHref) $('#dl-png').href = pngHref + '?dl=1';
 
+  $('#btn-rerender').hidden = false;
+  $('#btn-delete-active').hidden = false;
   $('#ogame-ship-select').hidden = !has3d;
   $('#btn-deploy-ogame').hidden = !has3d;
 
@@ -1233,6 +1316,10 @@ function renderHistory() {
       card.innerHTML = `
         <div class="hist-thumb">
           ${thumbSrc ? `<img src="${thumbSrc}" loading="lazy" alt="">` : ''}
+          <div class="hist-actions">
+            <button type="button" class="hist-act-btn rerender" title="Re-render">&#8635;</button>
+            <button type="button" class="hist-act-btn del" title="Delete">&times;</button>
+          </div>
           <span class="hist-badge ${is3d ? '' : 'badge-2d'}">${is3d ? '3D GLB' : '2D PNG'}</span>
         </div>
         <div class="hist-title"></div>
@@ -1240,10 +1327,111 @@ function renderHistory() {
       `;
       card.querySelector('.hist-title').textContent = titleText;
       card.querySelector('.hist-sub').textContent = subText;
+      card.querySelector('.hist-act-btn.rerender').onclick = (e) => {
+        e.stopPropagation();
+        rerenderItem(item);
+      };
+      card.querySelector('.hist-act-btn.del').onclick = (e) => {
+        e.stopPropagation();
+        deleteItem(item);
+      };
       card.onclick = () => selectActiveItem(item);
       return card;
     })
   );
+}
+
+async function deleteItem(item) {
+  if (!item?.id) return;
+  try {
+    const res = await fetch('/api/delete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: item.id }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Delete failed');
+    state.historyItems = state.historyItems.filter((it) => it.id !== item.id);
+    if (state.activeItem?.id === item.id) {
+      if (state.historyItems.length > 0) {
+        selectActiveItem(state.historyItems[0]);
+      } else {
+        clearActiveSelection();
+      }
+    } else {
+      renderHistory();
+    }
+  } catch (err) {
+    showError(err.message || String(err));
+  }
+}
+
+async function clearAllOutputs() {
+  if (!window.confirm('Delete all generated assets in outputs/?')) return;
+  try {
+    const res = await fetch('/api/clear-outputs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Clear failed');
+    state.historyItems = [];
+    clearActiveSelection();
+  } catch (err) {
+    showError(err.message || String(err));
+  }
+}
+
+function rerenderItem(item) {
+  if (!item) return;
+  if (item.prompt) $('#prompt-input').value = item.prompt;
+  if (item.glb_url) {
+    if (item.source_image_url) {
+      runGeneration(
+        '/api/image-to-3d',
+        {
+          source_url: item.source_image_url,
+          prompt: item.prompt || '',
+          steps: Number($('#steps-3d').value),
+          octree_resolution: Number($('#octree-res').value),
+          target_faces: Number($('#target-faces').value),
+          engine_3d: $('#engine-3d').value,
+          seed: '',
+          remove_bg: $('#remove-bg').checked,
+        },
+        'Re-rendering 3D asset'
+      );
+    } else {
+      runGeneration(
+        '/api/text-to-3d',
+        {
+          prompt: item.prompt || $('#prompt-input').value.trim(),
+          auto_isolate_prompt: $('#auto-isolate').checked,
+          steps_3d: Number($('#steps-3d').value),
+          octree_resolution: Number($('#octree-res').value),
+          target_faces: Number($('#target-faces').value),
+          engine_3d: $('#engine-3d').value,
+          seed: '',
+        },
+        'Re-rendering 2D → 3D asset'
+      );
+    }
+  } else {
+    const [w, h] = $('#shape-2d').value.split('x').map(Number);
+    runGeneration(
+      '/api/generate',
+      {
+        prompt: item.prompt || $('#prompt-input').value.trim(),
+        width: w || item.width || 512,
+        height: h || item.height || 512,
+        steps: Number($('#steps-2d').value),
+        seed: '',
+        anatomy_guard: $('#anatomy-guard').checked,
+      },
+      'Re-rendering 2D image'
+    );
+  }
 }
 
 async function refreshHistory(selectFirst = false) {
@@ -1266,6 +1454,8 @@ function selectSampleByName(name) {
   $('#upload-preview').src = found.url;
   $('#upload-preview').hidden = false;
   $('#dropzone-text').textContent = `Selected sample: ${found.name}`;
+  const matchedPreset = state.presets.find((p) => p.sample_name === found.name);
+  $('#prompt-input').value = matchedPreset ? matchedPreset.prompt : found.label;
 }
 
 function renderPresets() {
@@ -1499,6 +1689,7 @@ $('#generate-btn').addEventListener('click', () => {
         height,
         steps: Number($('#steps-2d').value),
         seed: $('#seed-2d').value.trim(),
+        anatomy_guard: $('#anatomy-guard').checked,
       },
       'Running Z-Image Turbo INT8'
     );
@@ -1523,6 +1714,18 @@ $('#btn-convert-2d-to-3d').addEventListener('click', () => {
     },
     'Converting 2D image to 3D with selected engine'
   );
+});
+
+$('#btn-rerender').addEventListener('click', () => {
+  if (state.activeItem) rerenderItem(state.activeItem);
+});
+
+$('#btn-delete-active').addEventListener('click', () => {
+  if (state.activeItem) deleteItem(state.activeItem);
+});
+
+$('#btn-clear-all').addEventListener('click', () => {
+  clearAllOutputs();
 });
 
 $('#btn-deploy-ogame').addEventListener('click', async () => {
