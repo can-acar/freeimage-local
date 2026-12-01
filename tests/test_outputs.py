@@ -53,6 +53,93 @@ class OutputFilesTest(unittest.TestCase):
         self.assertTrue((OUT_DIR / "item1.matid.png").is_file())
         self.assertFalse((OUT_DIR.parent / "evil.matid.png").exists())
 
+    def test_matid_updates_refresh_2d_pbr_maps_and_delete_removes_them(self):
+        Image.new("RGB", (64, 64), (255, 255, 255)).save(OUT_DIR / "img2d.png")
+        (OUT_DIR / "img2d.json").write_text(json.dumps({"id": "img2d", "name": "img2d.png", "url": "/outputs/img2d.png"}))
+        auto = serve.auto_matid_for_source({"id": "img2d", "source_url": "/outputs/img2d.png"})
+        saved = serve.save_matid_for_item({"id": "img2d", "matid_base64": auto["matid_base64"]})
+        for result in (auto, saved):
+            self.assertEqual(result["orm_url"], "/outputs/img2d.orm.png")
+        meta = json.loads((OUT_DIR / "img2d.json").read_text())
+        self.assertEqual(meta["normal_url"], "/outputs/img2d.normal.png")
+        self.assertTrue((OUT_DIR / "img2d.orm.png").is_file())
+        serve.delete_output_item({"id": "img2d"})
+        self.assertEqual(list(OUT_DIR.iterdir()), [])
+
+
+class OgameExportTest(unittest.TestCase):
+    def test_export_turns_ship_nose_to_positive_z_and_keeps_texture(self):
+        import numpy as np
+        import trimesh
+
+        hull = trimesh.creation.box(extents=[4.0, 0.4, 0.6])
+        wings = trimesh.creation.box(extents=[0.6, 0.3, 3.0])
+        wings.apply_translation([1.7, 0.0, 0.0])
+        ship = trimesh.util.concatenate([hull, wings])
+        ship.visual = trimesh.visual.TextureVisuals(
+            uv=np.random.default_rng(0).random((len(ship.vertices), 2)),
+            image=Image.new("RGB", (8, 8), (200, 40, 40)),
+        )
+        ship.export(OUT_DIR / "ship.glb")
+
+        models_dir = Path(tempfile.mkdtemp(prefix="fi-test-models-"))
+        serve.OGAME_MODELS_DIR = str(models_dir)
+        serve.export_to_ogame({"glb_name": "ship.glb", "ship_type": "cruiser"})
+
+        out = trimesh.load(models_dir / "cruiser.glb", force="scene")
+        verts = out.to_geometry().vertices
+        ext = verts.max(axis=0) - verts.min(axis=0)
+        self.assertGreater(ext[2], ext[0])
+        wing_end_z = verts[np.abs(verts[:, 0]) > 1.0][:, 2].mean()
+        self.assertLess(wing_end_z, 0.0)
+        geom = next(iter(out.geometry.values()))
+        self.assertIsNotNone(geom.visual.material.baseColorTexture)
+
+
+class ShipPlatingTest(unittest.TestCase):
+    def ship(self, engine_z: float):
+        import trimesh
+
+        hull = trimesh.creation.box(extents=[0.6, 0.4, 4.0])
+        engines = trimesh.creation.box(extents=[2.4, 0.8, 0.6])
+        engines.apply_translation([0.0, 0.0, engine_z])
+        return trimesh.util.concatenate([hull, engines])
+
+    def test_tail_sign_follows_the_wide_engine_end(self):
+        import numpy as np
+
+        self.assertEqual(serve.ship_tail_sign(np.asarray(self.ship(1.7).vertices), 2), 1.0)
+        self.assertEqual(serve.ship_tail_sign(np.asarray(self.ship(-1.7).vertices), 2), -1.0)
+
+    def test_plating_gives_colour_and_relief_for_every_point(self):
+        import numpy as np
+        import trimesh
+
+        mesh = self.ship(-1.7)
+        pts, fids = trimesh.sample.sample_surface(mesh, 2000, seed=0)
+        rgb, grad = serve.sample_ship_plating(np.asarray(mesh.vertices), pts, mesh.face_normals[fids])
+        self.assertEqual(rgb.shape, (2000, 3))
+        self.assertTrue(((rgb >= 0) & (rgb <= 1)).all())
+        self.assertGreater(float(rgb.std()), 0.01)
+        self.assertGreater(float(np.abs(grad).mean()), 0.0)
+
+
+    def test_relief_maps_exactly_into_a_rotated_and_unevenly_scaled_bake_frame(self):
+        import numpy as np
+
+        rng = np.random.default_rng(1)
+        world = rng.normal(size=(500, 3))
+        rot = np.array([[0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]])
+        lin = rot @ np.diag([1.25, 0.8, 1.0])
+        bake = world @ lin + np.array([0.3, -0.2, 0.1])
+        grad_world = rng.normal(size=(500, 3))
+        got = serve.world_gradient_to_bake(grad_world, world, bake)
+        moved = rng.normal(size=(500, 3)) * 1e-3
+        dh_world = (grad_world * moved).sum(axis=1)
+        dh_bake = (got * (moved @ lin)).sum(axis=1)
+        scale = np.linalg.norm(grad_world, axis=1) / np.linalg.norm(grad_world @ np.linalg.inv(lin).T, axis=1)
+        np.testing.assert_allclose(dh_bake, dh_world * scale, rtol=1e-4, atol=1e-9)
+
 
 class RequestGateTest(unittest.TestCase):
     @classmethod

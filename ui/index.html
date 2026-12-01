@@ -957,6 +957,10 @@
             </select>
           </div>
         </div>
+        <label class="toggle-row">
+          <span>Ship hull plating on sides the image does not show</span>
+          <input type="checkbox" id="ship-plating" checked>
+        </label>
       </div>
 
       <div id="image-section" class="card">
@@ -1728,6 +1732,7 @@
         cockpit: $('#mat-cockpit').value,
         thruster: $('#mat-thruster').value,
         accent: $('#mat-accent').value,
+        plating: $('#ship-plating').checked,
       };
     }
 

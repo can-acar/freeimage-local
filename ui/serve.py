@@ -8,7 +8,6 @@ import json
 import os
 import random
 import re
-import shutil
 import sys
 import threading
 import time
@@ -690,6 +689,76 @@ def detect_symmetry_plane(vertices: np.ndarray) -> tuple[int, float] | None:
     return None
 
 
+def ship_tail_sign(pts: np.ndarray, long_axis: int) -> float:
+    lo, hi = pts[:, long_axis].min(), pts[:, long_axis].max()
+    band = 0.15 * (hi - lo)
+    side = [a for a in range(3) if a != long_axis]
+
+    def spread(mask: np.ndarray) -> float:
+        return float(pts[mask][:, side].std(axis=0).sum()) if int(mask.sum()) > 4 else 0.0
+
+    return 1.0 if spread(pts[:, long_axis] > hi - band) > spread(pts[:, long_axis] < lo + band) else -1.0
+
+
+PLATING_DIR = HERE / "plating"
+PLATING_REGIONS = ("hull", "wing", "tail")
+PLATING_RELIEF = 0.5
+_plating_cache: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def load_plating(name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if name not in _plating_cache:
+        rgb = np.asarray(Image.open(PLATING_DIR / f"{name}.jpg").convert("RGB"), dtype=np.float32) / 255.0
+        lum = rgb.mean(axis=2)
+        height = lum - gaussian_filter(lum, 8, mode="wrap")
+        _plating_cache[name] = (rgb, sobel(height, axis=1, mode="wrap"), sobel(height, axis=0, mode="wrap"))
+    return _plating_cache[name]
+
+
+def sample_ship_plating(mesh_verts: np.ndarray, pts: np.ndarray, nrms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    ext = mesh_verts.max(axis=0) - mesh_verts.min(axis=0)
+    long_axis = 0 if ext[0] > ext[2] else 2
+    lat_axis = 2 - long_axis
+    tail_sign = ship_tail_sign(mesh_verts, long_axis)
+    tail_pos = pts[:, long_axis] * tail_sign
+    tail_max = float((mesh_verts[:, long_axis] * tail_sign).max())
+    lat_center = 0.5 * (mesh_verts[:, lat_axis].max() + mesh_verts[:, lat_axis].min())
+    lat_half = 0.5 * float(ext[lat_axis])
+
+    region = np.zeros(len(pts), dtype=np.int32)
+    region[np.abs(pts[:, lat_axis] - lat_center) > 0.42 * lat_half] = 1
+    region[tail_pos > tail_max - 0.16 * float(ext[long_axis])] = 2
+
+    tiles_per_unit = 4.0 / max(float(ext.max()), 1e-4)
+    blend = np.abs(nrms) ** 4
+    blend /= np.maximum(blend.sum(axis=1, keepdims=True), 1e-8)
+    rgb_out = np.zeros((len(pts), 3), dtype=np.float32)
+    grad_out = np.zeros((len(pts), 3), dtype=np.float32)
+    for r, name in enumerate(PLATING_REGIONS):
+        sel = region == r
+        if not sel.any():
+            continue
+        tex, gx, gy = load_plating(name)
+        th, tw = tex.shape[:2]
+        for proj_axis, (a, b) in enumerate(((1, 2), (0, 2), (0, 1))):
+            w = blend[sel, proj_axis]
+            coords = [pts[sel, b] * tiles_per_unit * th, pts[sel, a] * tiles_per_unit * tw]
+            for ch in range(3):
+                rgb_out[sel, ch] += w * map_coordinates(tex[:, :, ch], coords, order=1, mode="grid-wrap")
+            grad_out[sel, a] += w * map_coordinates(gx, coords, order=1, mode="grid-wrap")
+            grad_out[sel, b] += w * map_coordinates(gy, coords, order=1, mode="grid-wrap")
+    return rgb_out, grad_out
+
+
+def world_gradient_to_bake(grad_world: np.ndarray, world_pos: np.ndarray, bake_pos: np.ndarray) -> np.ndarray:
+    step = max(1, len(world_pos) // 20000)
+    fit_in = np.hstack([world_pos[::step], np.ones((len(world_pos[::step]), 1))]).astype(np.float64)
+    affine, *_ = np.linalg.lstsq(fit_in, bake_pos[::step].astype(np.float64), rcond=None)
+    grad_bake = grad_world @ np.linalg.inv(affine[:3]).T
+    keep_len = np.linalg.norm(grad_world, axis=1, keepdims=True) / np.maximum(np.linalg.norm(grad_bake, axis=1, keepdims=True), 1e-12)
+    return (grad_bake * keep_len).astype(np.float32)
+
+
 def project_photo_onto_uv_pixels(
     mesh: trimesh.Trimesh,
     gb_world_pos: np.ndarray,
@@ -700,7 +769,8 @@ def project_photo_onto_uv_pixels(
     sample_nrms: np.ndarray | None = None,
     sample_sf3d_rgb: np.ndarray | None = None,
     material_id_2d: np.ndarray | None = None,
-) -> tuple[np.ndarray, float, float, bool, np.ndarray | None]:
+    ship_plating: bool = False,
+) -> tuple[np.ndarray, float, float, bool, np.ndarray | None, np.ndarray | None]:
     clean_rgb, crop_alpha, dist_in, (y0, y1, x0, x1) = prepare_projection_source(source_rgba)
     clean_rgb = delight_projection_rgb(clean_rgb, crop_alpha)
     cam = fit_camera_to_rgba(
@@ -712,7 +782,7 @@ def project_photo_onto_uv_pixels(
         sample_nrms=sample_nrms,
     )
     if cam["iou"] < 0.72:
-        return calibrate_albedo_to_source(sf3d_albedo, source_rgba), cam["iou"], 0.0, False, None
+        return calibrate_albedo_to_source(sf3d_albedo, source_rgba), cam["iou"], 0.0, False, None, None
 
     crop_matid = None
     if material_id_2d is not None:
@@ -801,7 +871,11 @@ def project_photo_onto_uv_pixels(
         uv_matid = np.where(w_final > 0.25, uv_matid, 0).astype(np.int32)
 
     overlap = w_final > 0.55
-    if int(overlap.sum()) >= 256:
+    if ship_plating and int(overlap.sum()) >= 256:
+        plating_rgb, plating_grad = sample_ship_plating(np.asarray(mesh.vertices, dtype=np.float32), gb_world_pos, gb_world_nrm)
+        plating_mean = plating_rgb.mean(axis=0)
+        hidden_fill = np.clip(plating_rgb - 0.5 * plating_mean + 0.5 * photo_rgb[overlap].mean(axis=0), 0.0, 1.0)
+    elif int(overlap.sum()) >= 256:
         ph_ov = photo_rgb[overlap]
         sf_ov = sf3d_albedo[overlap]
         ph_mean = ph_ov.mean(axis=0)
@@ -810,12 +884,15 @@ def project_photo_onto_uv_pixels(
         sf_std = np.maximum(sf_ov.std(axis=0), 0.03)
         scale = np.clip(ph_std / sf_std, 0.65, 1.45)
         matched = (sf3d_albedo - sf_mean) * scale + ph_mean
-        sf3d_cal = np.clip(sf3d_albedo * 0.15 + matched * 0.85, 0.0, 1.0).astype(np.float32)
+        hidden_fill = np.clip(sf3d_albedo * 0.15 + matched * 0.85, 0.0, 1.0).astype(np.float32)
+        plating_grad = None
     else:
-        sf3d_cal = calibrate_albedo_to_source(sf3d_albedo, source_rgba)
+        hidden_fill = calibrate_albedo_to_source(sf3d_albedo, source_rgba)
+        plating_grad = None
 
-    blended = np.clip(photo_rgb * w_final[:, None] + sf3d_cal * (1.0 - w_final[:, None]), 0.0, 1.0).astype(np.float32)
-    return blended, float(cam["iou"]), float((w_final > 0.3).mean()), sym is not None, uv_matid
+    blended = np.clip(photo_rgb * w_final[:, None] + hidden_fill * (1.0 - w_final[:, None]), 0.0, 1.0).astype(np.float32)
+    relief = None if plating_grad is None else (plating_grad * (1.0 - w_final[:, None])).astype(np.float32)
+    return blended, float(cam["iou"]), float((w_final > 0.3).mean()), sym is not None, uv_matid, relief
 
 
 def compute_vertex_cavity_ao(mesh: trimesh.Trimesh) -> np.ndarray:
@@ -1228,7 +1305,7 @@ def bake_sf3d_triplane_onto_mesh(
 
         uv_matid_fg = None
         if source_rgba is not None and len(albedo_fg_np) > 0:
-            albedo_fg_np, _, _, _, uv_matid_fg = project_photo_onto_uv_pixels(
+            albedo_fg_np, _, _, _, uv_matid_fg, plating_relief = project_photo_onto_uv_pixels(
                 welded_gltf_mesh,
                 gb_world_pos,
                 gb_world_nrm,
@@ -1238,7 +1315,13 @@ def bake_sf3d_triplane_onto_mesh(
                 sample_nrms=sample_nrms,
                 sample_sf3d_rgb=sample_sf3d_rgb,
                 material_id_2d=material_id_2d,
+                ship_plating=bool((material_regions or {}).get("plating", False)),
             )
+            if plating_relief is not None:
+                relief_bake = world_gradient_to_bake(plating_relief, gb_world_pos, gb_pos.detach().cpu().numpy())
+                relief_t = torch.from_numpy(relief_bake).to(perturb_nrm.device, dtype=perturb_nrm.dtype)
+                relief_t = relief_t - (relief_t * perturb_nrm).sum(dim=-1, keepdim=True) * perturb_nrm
+                perturb_nrm = F.normalize(perturb_nrm - PLATING_RELIEF * relief_t, dim=-1)
 
         if len(albedo_fg_np) > 0:
             albedo_fg_np = np.clip(albedo_fg_np * gb_ao, 0.0, 1.0).astype(np.float32)
@@ -2402,6 +2485,21 @@ def generate_text_to_3d(body: dict) -> dict:
     return mesh_meta
 
 
+def orient_ship_nose_to_pos_z(scene: trimesh.Scene) -> None:
+    # the game's ships fly along +Z with Y up; the wider end of the long axis is treated as the engine side
+    # shortcut: boxy hulls with equal-width ends can come out reversed, add a manual flip if that shows up
+    verts = np.asarray(scene.to_geometry().vertices, dtype=np.float64)
+    if len(verts) < 8:
+        return
+    ext = verts.max(axis=0) - verts.min(axis=0)
+    yaw = -np.pi / 2 if ext[0] > ext[2] else 0.0
+    rot = trimesh.transformations.rotation_matrix(yaw, [0, 1, 0])
+    pts = trimesh.transform_points(verts, rot)
+    if ship_tail_sign(pts, 2) > 0:
+        rot = trimesh.transformations.rotation_matrix(np.pi, [0, 1, 0]) @ rot
+    scene.apply_transform(rot)
+
+
 def export_to_ogame(body: dict) -> dict:
     glb_name = str(body.get("glb_name", "")).strip()
     ship_type = str(body.get("ship_type", "")).strip()
@@ -2414,7 +2512,9 @@ def export_to_ogame(body: dict) -> dict:
     models_dir = Path(OGAME_MODELS_DIR)
     models_dir.mkdir(parents=True, exist_ok=True)
     target_path = models_dir / f"{ship_type}.glb"
-    shutil.copy2(OUT / glb_name, target_path)
+    scene = trimesh.load(OUT / glb_name, force="scene")
+    orient_ship_nose_to_pos_z(scene)
+    scene.export(str(target_path), file_type="glb")
     return {"success": True, "shipType": ship_type, "targetPath": str(target_path)}
 
 
@@ -2472,6 +2572,20 @@ def delete_output_item(body: dict) -> dict:
     return {"success": True, "id": item_id, "deleted": deleted}
 
 
+def refresh_2d_pbr(item_id: str, data: dict, matid_img: Image.Image, body: dict) -> dict:
+    if data.get("glb_url"):
+        return {}
+    src_name = str(data.get("name", "")).strip()
+    src_path = OUT / src_name if src_name and SAFE_NAME.match(src_name) else OUT / f"{item_id}.png"
+    if not src_path.is_file():
+        return {}
+    regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else data.get("material_regions")
+    with Image.open(src_path) as src_img:
+        pbr_urls = save_2d_pbr_maps(item_id, src_img, matid_img, material_regions=regions)
+    data.update(pbr_urls)
+    return pbr_urls
+
+
 def auto_matid_for_source(body: dict) -> dict:
     item_id = str(body.get("id", "")).strip()
     pil_img, _ = resolve_input_image(body, item_id or "auto")
@@ -2490,15 +2604,7 @@ def auto_matid_for_source(body: dict) -> dict:
             try:
                 data = json.loads(json_path.read_text())
                 data["matid_url"] = matid_url
-                if not data.get("glb_url"):
-                    src_name = str(data.get("name", "")).strip()
-                    src_path = OUT / src_name if src_name and SAFE_NAME.match(src_name) else OUT / f"{item_id}.png"
-                    if src_path.is_file():
-                        regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else data.get("material_regions")
-                        with Image.open(src_path) as src_img:
-                            pbr_urls = save_2d_pbr_maps(item_id, src_img, matid_img, material_regions=regions)
-                        data.update(pbr_urls)
-                        out_obj.update(pbr_urls)
+                out_obj.update(refresh_2d_pbr(item_id, data, matid_img, body))
                 json_path.write_text(json.dumps(data, indent=2))
             except (OSError, ValueError):
                 pass
@@ -2524,15 +2630,7 @@ def save_matid_for_item(body: dict) -> dict:
     if json_path.is_file():
         data = json.loads(json_path.read_text())
         data["matid_url"] = matid_url
-        if not data.get("glb_url"):
-            src_name = str(data.get("name", "")).strip()
-            src_path = OUT / src_name if src_name and SAFE_NAME.match(src_name) else OUT / f"{item_id}.png"
-            if src_path.is_file():
-                regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else data.get("material_regions")
-                with Image.open(src_path) as src_img:
-                    pbr_urls = save_2d_pbr_maps(item_id, src_img, pil_img, material_regions=regions)
-                data.update(pbr_urls)
-                out_obj.update(pbr_urls)
+        out_obj.update(refresh_2d_pbr(item_id, data, pil_img, body))
         json_path.write_text(json.dumps(data, indent=2))
     return out_obj
 
