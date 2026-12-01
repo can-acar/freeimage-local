@@ -454,8 +454,9 @@
       display: none;
       align-items: center;
       justify-content: center;
-      gap: 18px;
-      padding: 68px 24px 24px;
+      flex-wrap: wrap;
+      gap: 14px;
+      padding: 68px 20px 20px;
       overflow: auto;
       background: var(--bg);
       z-index: 5;
@@ -470,9 +471,9 @@
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 12px;
-      flex: 1 1 0;
-      min-width: 0;
-      max-width: 380px;
+      flex: 1 1 250px;
+      min-width: 240px;
+      max-width: 340px;
       width: 100%;
       max-height: 100%;
       display: flex;
@@ -1123,6 +1124,21 @@
           <div class="inspect-card" id="card-texture" hidden>
             <span class="section-label" style="margin:0;">Baked UV Albedo Texture</span>
             <img id="inspect-tex-img" alt="">
+          </div>
+          <div class="inspect-card" id="card-2d-normal" hidden>
+            <span class="section-label" style="margin:0;">Normal Map (Tangent)</span>
+            <img id="inspect-normal-img" alt="">
+            <a id="dl-2d-normal" class="btn-sm" href="#" download>Download Normal</a>
+          </div>
+          <div class="inspect-card" id="card-2d-orm" hidden>
+            <span class="section-label" style="margin:0;">ORM (AO · Rough · Metal)</span>
+            <img id="inspect-orm-img" alt="">
+            <a id="dl-2d-orm" class="btn-sm" href="#" download>Download ORM</a>
+          </div>
+          <div class="inspect-card" id="card-2d-emissive" hidden>
+            <span class="section-label" style="margin:0;">Emissive Map (Glow)</span>
+            <img id="inspect-emissive-img" alt="">
+            <a id="dl-2d-emissive" class="btn-sm" href="#" download>Download Emissive</a>
           </div>
         </div>
 
@@ -1804,10 +1820,35 @@
       if (view === '2d') requestAnimationFrame(syncMatidCanvasBox);
     }
 
+    function update2dPbrCards(item, bustCache = false) {
+      const show2d = Boolean(item && !item.glb_url);
+      const suffix = bustCache ? `?t=${Date.now()}` : '';
+      const specs = [
+        ['#card-2d-normal', '#inspect-normal-img', '#dl-2d-normal', show2d ? item.normal_url : null],
+        ['#card-2d-orm', '#inspect-orm-img', '#dl-2d-orm', show2d ? item.orm_url : null],
+        ['#card-2d-emissive', '#inspect-emissive-img', '#dl-2d-emissive', show2d ? item.emissive_url : null],
+      ];
+      for (const [cardSel, imgSel, dlSel, url] of specs) {
+        const card = $(cardSel);
+        const img = $(imgSel);
+        const dl = $(dlSel);
+        if (url) {
+          card.hidden = false;
+          img.src = url + suffix;
+          dl.href = url + '?dl=1';
+        } else {
+          card.hidden = true;
+          img.removeAttribute('src');
+          dl.href = '#';
+        }
+      }
+    }
+
     function clearActiveSelection() {
       state.activeItem = null;
       clearModel();
       clearMatidCanvas();
+      update2dPbrCards(null);
       $('#card-source').hidden = true;
       $('#card-rgba').hidden = true;
       $('#card-texture').hidden = true;
@@ -1879,6 +1920,8 @@
         $('#inspect-tex-img').removeAttribute('src');
         $('#pip-texture').removeAttribute('src');
       }
+
+      update2dPbrCards(item);
 
       $('#dl-glb').hidden = !item.glb_url;
       if (item.glb_url) $('#dl-glb').href = item.glb_url + '?dl=1';
@@ -1971,6 +2014,7 @@
 
     async function deleteItem(item) {
       if (!item?.id) return;
+      if (!window.confirm('Delete this asset and all of its files?')) return;
       try {
         const res = await fetch('/api/delete', {
           method: 'POST',
@@ -2373,11 +2417,15 @@
         const res = await fetch('/api/auto-matid', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ source_url: src, id: state.activeItem.id }),
+          body: JSON.stringify({ source_url: src, id: state.activeItem.id, material_regions: getMaterialRegions() }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Auto mask failed');
         if (data.matid_url) state.activeItem.matid_url = data.matid_url;
+        if ('normal_url' in data) state.activeItem.normal_url = data.normal_url;
+        if ('orm_url' in data) state.activeItem.orm_url = data.orm_url;
+        if ('emissive_url' in data) state.activeItem.emissive_url = data.emissive_url;
+        update2dPbrCards(state.activeItem, true);
         drawMatidFromSrc(data.matid_base64);
       } catch (err) {
         showError(err.message || String(err));
@@ -2394,11 +2442,19 @@
         const res = await fetch('/api/save-matid', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id: state.activeItem.id, matid_base64: matidCanvas.toDataURL('image/png') }),
+          body: JSON.stringify({
+            id: state.activeItem.id,
+            matid_base64: matidCanvas.toDataURL('image/png'),
+            material_regions: getMaterialRegions(),
+          }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Save mask failed');
         state.activeItem.matid_url = data.matid_url;
+        if ('normal_url' in data) state.activeItem.normal_url = data.normal_url;
+        if ('orm_url' in data) state.activeItem.orm_url = data.orm_url;
+        if ('emissive_url' in data) state.activeItem.emissive_url = data.emissive_url;
+        update2dPbrCards(state.activeItem, true);
         state.matidDirty = false;
         btn.textContent = 'Saved';
         setTimeout(() => {

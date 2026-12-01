@@ -1981,6 +1981,49 @@ def decode_material_id_image(matid_img: Image.Image) -> np.ndarray:
     return np.where(fg, nearest, 0).astype(np.int32)
 
 
+def save_2d_pbr_maps(
+    item_id: str,
+    pil_image: Image.Image,
+    matid_img: Image.Image,
+    material_regions: dict | None = None,
+) -> dict:
+    rgb_img = pil_image.convert("RGB")
+    if matid_img.size != rgb_img.size:
+        matid_img = matid_img.resize(rgb_img.size, Image.Resampling.NEAREST)
+    alb_rgb = (np.asarray(rgb_img, dtype=np.float32) / 255.0).astype(np.float32)
+    matid_cls = decode_material_id_image(matid_img)
+    fg_mask = matid_cls > 0
+    v_mask = fg_mask if (fg_mask.any() and float(fg_mask.mean()) < 0.95) else None
+    normal_img, mr_img, emissive_img = synthesize_pbr_detail_maps(
+        alb_rgb,
+        base_normal_rgb=None,
+        cavity_ao_map=None,
+        valid_mask=v_mask,
+        base_metallic=0.42,
+        base_roughness=0.48,
+        matid_uv=matid_cls,
+        material_regions=material_regions,
+    )
+    normal_name = f"{item_id}.normal.png"
+    orm_name = f"{item_id}.orm.png"
+    emissive_name = f"{item_id}.emissive.png"
+    normal_img.save(OUT / normal_name)
+    mr_img.save(OUT / orm_name)
+    emissive_path = OUT / emissive_name
+    if emissive_img is not None:
+        emissive_img.save(emissive_path)
+        emissive_url = f"/outputs/{emissive_name}"
+    else:
+        if emissive_path.is_file():
+            emissive_path.unlink()
+        emissive_url = None
+    return {
+        "normal_url": f"/outputs/{normal_name}",
+        "orm_url": f"/outputs/{orm_name}",
+        "emissive_url": emissive_url,
+    }
+
+
 def enforce_vehicle_anatomy_prompt(prompt: str, enabled: bool = True) -> str:
     if not enabled:
         return prompt
@@ -2051,6 +2094,7 @@ def generate_2d_image(body: dict) -> dict:
     with Image.open(out_path) as gen_img:
         matid_img = generate_material_id_map(gen_img)
         matid_img.save(OUT / matid_name)
+        pbr_urls = save_2d_pbr_maps(item_id, gen_img, matid_img, material_regions=material_regions)
 
     meta = {
         "id": item_id,
@@ -2059,6 +2103,7 @@ def generate_2d_image(body: dict) -> dict:
         "url": f"/outputs/{filename}",
         "image_url": f"/outputs/{filename}",
         "matid_url": f"/outputs/{matid_name}",
+        **pbr_urls,
         "material_regions": material_regions,
         "prompt": prompt,
         "width": w,
@@ -2395,6 +2440,9 @@ def delete_output_item(body: dict) -> dict:
         f"{item_id}.texture.png",
         f"{item_id}.source.png",
         f"{item_id}.matid.png",
+        f"{item_id}.normal.png",
+        f"{item_id}.orm.png",
+        f"{item_id}.emissive.png",
     }
     json_path = OUT / f"{item_id}.json"
     if json_path.is_file():
@@ -2403,7 +2451,7 @@ def delete_output_item(body: dict) -> dict:
             name = str(data.get("name", "")).strip()
             if name and SAFE_NAME.match(name):
                 candidates.add(name)
-            for key in ("glb_url", "obj_url", "rgba_image_url", "texture_url", "matid_url", "url"):
+            for key in ("glb_url", "obj_url", "rgba_image_url", "texture_url", "matid_url", "normal_url", "orm_url", "emissive_url", "url"):
                 val = str(data.get(key, "")).strip()
                 if val.startswith("/outputs/"):
                     fname = val[len("/outputs/") :]
@@ -2431,20 +2479,30 @@ def auto_matid_for_source(body: dict) -> dict:
     buf = io.BytesIO()
     matid_img.save(buf, format="PNG")
     b64_str = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-    matid_url = None
+    out_obj = {"matid_base64": b64_str, "matid_url": None}
     if item_id and ".." not in item_id and SAFE_ID.match(item_id):
         matid_name = f"{item_id}.matid.png"
         matid_img.save(OUT / matid_name)
         matid_url = f"/outputs/{matid_name}"
+        out_obj["matid_url"] = matid_url
         json_path = OUT / f"{item_id}.json"
         if json_path.is_file():
             try:
                 data = json.loads(json_path.read_text())
                 data["matid_url"] = matid_url
+                if not data.get("glb_url"):
+                    src_name = str(data.get("name", "")).strip()
+                    src_path = OUT / src_name if src_name and SAFE_NAME.match(src_name) else OUT / f"{item_id}.png"
+                    if src_path.is_file():
+                        regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else data.get("material_regions")
+                        with Image.open(src_path) as src_img:
+                            pbr_urls = save_2d_pbr_maps(item_id, src_img, matid_img, material_regions=regions)
+                        data.update(pbr_urls)
+                        out_obj.update(pbr_urls)
                 json_path.write_text(json.dumps(data, indent=2))
             except (OSError, ValueError):
                 pass
-    return {"matid_base64": b64_str, "matid_url": matid_url}
+    return out_obj
 
 
 def save_matid_for_item(body: dict) -> dict:
@@ -2461,12 +2519,22 @@ def save_matid_for_item(body: dict) -> dict:
     matid_name = f"{item_id}.matid.png"
     pil_img.save(OUT / matid_name)
     matid_url = f"/outputs/{matid_name}"
+    out_obj = {"success": True, "matid_url": matid_url}
     json_path = OUT / f"{item_id}.json"
     if json_path.is_file():
         data = json.loads(json_path.read_text())
         data["matid_url"] = matid_url
+        if not data.get("glb_url"):
+            src_name = str(data.get("name", "")).strip()
+            src_path = OUT / src_name if src_name and SAFE_NAME.match(src_name) else OUT / f"{item_id}.png"
+            if src_path.is_file():
+                regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else data.get("material_regions")
+                with Image.open(src_path) as src_img:
+                    pbr_urls = save_2d_pbr_maps(item_id, src_img, pil_img, material_regions=regions)
+                data.update(pbr_urls)
+                out_obj.update(pbr_urls)
         json_path.write_text(json.dumps(data, indent=2))
-    return {"success": True, "matid_url": matid_url}
+    return out_obj
 
 
 def clear_outputs() -> dict:
