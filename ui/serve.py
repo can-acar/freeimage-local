@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gc
 import io
 import json
 import os
@@ -140,6 +141,56 @@ def resolve_device() -> str:
     if torch.cuda.is_available():
         return "cuda"
     return "cpu"
+
+
+def release_gpu_memory():
+    gc.collect()
+    if torch.backends.mps.is_available():
+        try:
+            torch.mps.synchronize()
+            torch.mps.empty_cache()
+        except Exception:
+            pass
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def unload_models(
+    hunyuan: bool = True,
+    sf3d: bool = True,
+    rembg: bool = True,
+    zimage: bool = True,
+) -> dict:
+    global _ZIMAGE_PIPE, _HUNYUAN_PIPE, _SF3D_PIPE, _REMBG
+    targets = [
+        (hunyuan, "_HUNYUAN_PIPE"),
+        (sf3d, "_SF3D_PIPE"),
+        (rembg, "_REMBG"),
+        (zimage, "_ZIMAGE_PIPE"),
+    ]
+    for enabled, attr in targets:
+        if not enabled:
+            continue
+        model = globals().get(attr)
+        if model is not None:
+            if hasattr(model, "to"):
+                try:
+                    model.to("cpu")
+                except Exception:
+                    pass
+            globals()[attr] = None
+    release_gpu_memory()
+    gc.collect()
+    release_gpu_memory()
+    return {
+        "success": True,
+        "hunyuan_loaded": _HUNYUAN_PIPE is not None,
+        "sf3d_loaded": _SF3D_PIPE is not None,
+        "zimage_loaded": _ZIMAGE_PIPE is not None,
+    }
 
 
 def check_sd_server() -> bool:
@@ -1509,95 +1560,104 @@ def generate_3d_mesh(body: dict) -> dict:
 
     with GPU_LOCK:
         t0 = time.time()
-        if remove_bg:
-            if pil_image.mode == "RGBA" and np.asarray(pil_image.getchannel("A")).min() < 250:
-                rgba_image = pil_image
+        try:
+            if remove_bg:
+                if pil_image.mode == "RGBA" and np.asarray(pil_image.getchannel("A")).min() < 250:
+                    rgba_image = pil_image
+                else:
+                    remover = get_background_remover()
+                    rgba_image = remover(pil_image.convert("RGB"))
+                    if rgba_image.mode != "RGBA":
+                        rgba_image = rgba_image.convert("RGBA")
+                    del remover
             else:
-                remover = get_background_remover()
-                rgba_image = remover(pil_image.convert("RGB"))
-                if rgba_image.mode != "RGBA":
-                    rgba_image = rgba_image.convert("RGBA")
-        else:
-            rgba_image = pil_image.convert("RGBA")
+                rgba_image = pil_image.convert("RGBA")
 
-        rgba_image.save(OUT / rgba_name)
+            rgba_image.save(OUT / rgba_name)
+            unload_models(hunyuan=False, sf3d=False, rembg=True, zimage=False)
 
-        if engine_3d == "sf3d":
-            out_mesh, albedo_image = generate_sf3d_mesh_and_texture(
-                rgba_image,
-                target_faces=target_faces,
-                bake_resolution=1024,
-            )
-            engine_label = "SF3D (Stable Fast 3D 3.75G)"
-        else:
-            pipeline = get_hunyuan_pipeline()
-            try:
-                mesh = pipeline(
-                    image=rgba_image,
-                    num_inference_steps=steps,
-                    octree_resolution=octree_resolution,
-                    num_chunks=20000,
-                    mc_algo="mc",
-                    generator=torch.Generator(device="cpu").manual_seed(seed),
-                    output_type="trimesh",
-                )[0]
-            except Exception:
-                pipeline = get_hunyuan_pipeline(dtype=torch.float32)
-                mesh = pipeline(
-                    image=rgba_image,
-                    num_inference_steps=steps,
-                    octree_resolution=octree_resolution,
-                    num_chunks=20000,
-                    mc_algo="mc",
-                    generator=torch.Generator(device="cpu").manual_seed(seed),
-                    output_type="trimesh",
-                )[0]
-
-            mesh = clean_trimesh(mesh)
-            vertices = np.asarray(mesh.vertices, dtype=np.float32)
-            faces = np.asarray(mesh.faces, dtype=np.int32)
-            dec_vertices, dec_faces = simplify_mesh(vertices, faces, target_faces)
-            normalized = normalize_mesh_bounds(dec_vertices, target_extent=3.6)
-
-            out_mesh = trimesh.Trimesh(vertices=normalized, faces=dec_faces, process=True)
-            out_mesh.fix_normals()
-            if len(out_mesh.faces) > 0:
-                radial_dots = np.sum(out_mesh.face_normals * (out_mesh.triangles_center - out_mesh.centroid), axis=1)
-                if float(radial_dots.mean()) < 0:
-                    out_mesh.invert()
-
-            if engine_3d == "hunyuan_sf3d":
-                sf3d_model = get_sf3d_pipeline()
-                scene_codes, global_dict = run_sf3d_triplane_encoding(sf3d_model, rgba_image)
-                with torch.no_grad():
-                    ref_mesh = sf3d_model.triplane_to_meshes(scene_codes)[0]
-                ref_verts = ref_mesh.v_pos.detach().cpu().numpy().astype(np.float32)
-                ref_faces = ref_mesh.t_pos_idx.detach().cpu().numpy().astype(np.int32)
-                hy_gltf_verts = np.asarray(out_mesh.vertices, dtype=np.float32)
-                hy_faces = np.asarray(out_mesh.faces, dtype=np.int32)
-                tri_verts, yaw_steps = align_gltf_verts_to_sf3d_triplane(hy_gltf_verts, ref_verts)
-                out_mesh, albedo_image = bake_sf3d_triplane_onto_mesh(
-                    sf3d_model,
-                    scene_codes,
-                    global_dict,
-                    tri_verts,
-                    hy_faces,
+            if engine_3d == "sf3d":
+                out_mesh, albedo_image = generate_sf3d_mesh_and_texture(
+                    rgba_image,
+                    target_faces=target_faces,
                     bake_resolution=1024,
-                    undo_yaw_steps=yaw_steps,
-                    ref_mesh_verts=ref_verts,
-                    ref_mesh_faces=ref_faces,
-                    export_gltf_verts=hy_gltf_verts,
-                    source_rgba=rgba_image,
                 )
-                engine_label = "Hunyuan3D-2mini + SF3D AI Paint"
+                engine_label = "SF3D (Stable Fast 3D 3.75G)"
             else:
-                out_mesh, albedo_image = apply_baked_texture(out_mesh, rgba_image)
-                engine_label = "Hunyuan3D-2mini + Sci-Fi Atlas"
+                pipeline = get_hunyuan_pipeline()
+                try:
+                    mesh = pipeline(
+                        image=rgba_image,
+                        num_inference_steps=steps,
+                        octree_resolution=octree_resolution,
+                        num_chunks=20000,
+                        mc_algo="mc",
+                        generator=torch.Generator(device="cpu").manual_seed(seed),
+                        output_type="trimesh",
+                    )[0]
+                except Exception:
+                    pipeline = get_hunyuan_pipeline(dtype=torch.float32)
+                    mesh = pipeline(
+                        image=rgba_image,
+                        num_inference_steps=steps,
+                        octree_resolution=octree_resolution,
+                        num_chunks=20000,
+                        mc_algo="mc",
+                        generator=torch.Generator(device="cpu").manual_seed(seed),
+                        output_type="trimesh",
+                    )[0]
 
-        albedo_image.save(OUT / tex_name)
-        out_mesh.export(str(OUT / glb_name), file_type="glb")
-        out_mesh.export(str(OUT / obj_name), file_type="obj")
-        secs = round(time.time() - t0, 2)
+                mesh = clean_trimesh(mesh)
+                vertices = np.asarray(mesh.vertices, dtype=np.float32)
+                faces = np.asarray(mesh.faces, dtype=np.int32)
+                del pipeline, mesh
+                dec_vertices, dec_faces = simplify_mesh(vertices, faces, target_faces)
+                normalized = normalize_mesh_bounds(dec_vertices, target_extent=3.6)
+
+                out_mesh = trimesh.Trimesh(vertices=normalized, faces=dec_faces, process=True)
+                out_mesh.fix_normals()
+                if len(out_mesh.faces) > 0:
+                    radial_dots = np.sum(out_mesh.face_normals * (out_mesh.triangles_center - out_mesh.centroid), axis=1)
+                    if float(radial_dots.mean()) < 0:
+                        out_mesh.invert()
+
+                unload_models(hunyuan=True, sf3d=False, rembg=False, zimage=False)
+
+                if engine_3d == "hunyuan_sf3d":
+                    sf3d_model = get_sf3d_pipeline()
+                    scene_codes, global_dict = run_sf3d_triplane_encoding(sf3d_model, rgba_image)
+                    with torch.no_grad():
+                        ref_mesh = sf3d_model.triplane_to_meshes(scene_codes)[0]
+                    ref_verts = ref_mesh.v_pos.detach().cpu().numpy().astype(np.float32)
+                    ref_faces = ref_mesh.t_pos_idx.detach().cpu().numpy().astype(np.int32)
+                    hy_gltf_verts = np.asarray(out_mesh.vertices, dtype=np.float32)
+                    hy_faces = np.asarray(out_mesh.faces, dtype=np.int32)
+                    tri_verts, yaw_steps = align_gltf_verts_to_sf3d_triplane(hy_gltf_verts, ref_verts)
+                    out_mesh, albedo_image = bake_sf3d_triplane_onto_mesh(
+                        sf3d_model,
+                        scene_codes,
+                        global_dict,
+                        tri_verts,
+                        hy_faces,
+                        bake_resolution=1024,
+                        undo_yaw_steps=yaw_steps,
+                        ref_mesh_verts=ref_verts,
+                        ref_mesh_faces=ref_faces,
+                        export_gltf_verts=hy_gltf_verts,
+                        source_rgba=rgba_image,
+                    )
+                    del scene_codes, global_dict, ref_mesh, sf3d_model
+                    engine_label = "Hunyuan3D-2mini + SF3D AI Paint"
+                else:
+                    out_mesh, albedo_image = apply_baked_texture(out_mesh, rgba_image)
+                    engine_label = "Hunyuan3D-2mini + Sci-Fi Atlas"
+
+            albedo_image.save(OUT / tex_name)
+            out_mesh.export(str(OUT / glb_name), file_type="glb")
+            out_mesh.export(str(OUT / obj_name), file_type="obj")
+            secs = round(time.time() - t0, 2)
+        finally:
+            unload_models(hunyuan=True, sf3d=True, rembg=True, zimage=False)
 
     meta = {
         "id": item_id,
@@ -1636,12 +1696,15 @@ def generate_text_to_3d(body: dict) -> dict:
             f"{prompt}, isolated centered 3D asset on solid plain white studio background, "
             "isometric 3/4 view, sharp edges, no ground shadows"
         )
+    if auto_isolate:
+        # baked highlights end up in the albedo texture after projection
+        concept_prompt += ", flat even diffuse lighting, no specular highlights, no reflections, matte unlit albedo colors"
 
     img_meta = generate_2d_image(
         {
             "prompt": concept_prompt,
-            "width": int(body.get("width_2d", 512)),
-            "height": int(body.get("height_2d", 512)),
+            "width": int(body.get("width_2d", 1024)),
+            "height": int(body.get("height_2d", 1024)),
             "steps": int(body.get("steps_2d", 6)),
             "seed": body.get("seed"),
             "anatomy_guard": body.get("anatomy_guard", True),
@@ -1843,6 +1906,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, delete_output_item(body))
             if path == "/api/clear-outputs":
                 return self.json(200, clear_outputs())
+            if path == "/api/unload-models":
+                with GPU_LOCK:
+                    return self.json(200, unload_models(hunyuan=True, sf3d=True, rembg=True, zimage=True))
             return self.send(404, b"not found", "text/plain")
         except ValueError as e:
             self.json(400, {"error": str(e)})

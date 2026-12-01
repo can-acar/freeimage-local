@@ -119,7 +119,8 @@ Tips:
 python3.11 -m venv .venv
 git clone https://github.com/Stability-AI/stable-fast-3d vendor/stable-fast-3d
 git -C vendor/stable-fast-3d checkout ff21fc4 && git -C vendor/stable-fast-3d apply ../../scripts/sf3d-mps.patch
-.venv/bin/pip install -r requirements-3d.txt
+.venv/bin/pip install torch==2.15.0 setuptools wheel
+.venv/bin/pip install --no-build-isolation -r requirements-3d.txt
 ```
 
 Set `OGAME_MODELS_DIR=/path/to/models` before `./fi serve` to enable the OGame export button.
