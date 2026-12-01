@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 import trimesh
 from PIL import Image, ImageOps
-from scipy.ndimage import binary_dilation, binary_erosion, binary_fill_holes, distance_transform_edt, gaussian_filter, map_coordinates, maximum_filter
+from scipy.ndimage import binary_dilation, binary_erosion, binary_fill_holes, distance_transform_edt, gaussian_filter, map_coordinates, maximum_filter, sobel
 from scipy.spatial import cKDTree
 
 HERE = Path(__file__).resolve().parent
@@ -131,6 +131,7 @@ PROMPT_PRESETS = [
 
 _ZIMAGE_PIPE = None
 _HUNYUAN_PIPE = None
+_HUNYUAN_VARIANT = None
 _SF3D_PIPE = None
 _REMBG = None
 
@@ -164,7 +165,7 @@ def unload_models(
     rembg: bool = True,
     zimage: bool = True,
 ) -> dict:
-    global _ZIMAGE_PIPE, _HUNYUAN_PIPE, _SF3D_PIPE, _REMBG
+    global _ZIMAGE_PIPE, _HUNYUAN_PIPE, _HUNYUAN_VARIANT, _SF3D_PIPE, _REMBG
     targets = [
         (hunyuan, "_HUNYUAN_PIPE"),
         (sf3d, "_SF3D_PIPE"),
@@ -182,6 +183,8 @@ def unload_models(
                 except Exception:
                     pass
             globals()[attr] = None
+    if hunyuan:
+        _HUNYUAN_VARIANT = None
     release_gpu_memory()
     gc.collect()
     release_gpu_memory()
@@ -233,12 +236,21 @@ def get_background_remover():
     return _REMBG
 
 
-def get_hunyuan_pipeline(dtype: torch.dtype | None = None):
-    global _HUNYUAN_PIPE
-    if _HUNYUAN_PIPE is not None and dtype is None:
+def get_hunyuan_pipeline(dtype: torch.dtype | None = None, variant_key: str = "mini"):
+    global _HUNYUAN_PIPE, _HUNYUAN_VARIANT
+    if _HUNYUAN_PIPE is not None and dtype is None and _HUNYUAN_VARIANT == variant_key:
         return _HUNYUAN_PIPE
+    if _HUNYUAN_PIPE is not None:
+        unload_models(hunyuan=True, sf3d=False, rembg=False, zimage=False)
 
     from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+
+    if variant_key == "v2":
+        repo = "tencent/Hunyuan3D-2"
+        subfolder = "hunyuan3d-dit-v2-0-turbo"
+    else:
+        repo = "tencent/Hunyuan3D-2mini"
+        subfolder = "hunyuan3d-dit-v2-mini-turbo"
 
     device = resolve_device()
     candidates = [dtype] if dtype is not None else [torch.float16, torch.float32]
@@ -247,8 +259,8 @@ def get_hunyuan_pipeline(dtype: torch.dtype | None = None):
     for candidate_dtype in candidates:
         try:
             pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-                "tencent/Hunyuan3D-2mini",
-                subfolder="hunyuan3d-dit-v2-mini-turbo",
+                repo,
+                subfolder=subfolder,
                 use_safetensors=True,
                 variant="fp16",
                 device=device,
@@ -257,6 +269,7 @@ def get_hunyuan_pipeline(dtype: torch.dtype | None = None):
             pipeline.enable_flashvdm(mc_algo="mc")
             pipeline.to(device=device, dtype=candidate_dtype)
             _HUNYUAN_PIPE = pipeline
+            _HUNYUAN_VARIANT = variant_key
             return _HUNYUAN_PIPE
         except Exception as err:
             last_error = err
@@ -449,7 +462,7 @@ def project_points_camera(
     return x_p.astype(np.float32), y_p.astype(np.float32), z2.astype(np.float32), cam_dir
 
 
-def prepare_projection_source(source_rgba: Image.Image) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def prepare_projection_source(source_rgba: Image.Image) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]]:
     arr = np.asarray(source_rgba.convert("RGBA"), dtype=np.float32) / 255.0
     alpha = arr[:, :, 3]
     if float(alpha.min()) < 250.0 / 255.0:
@@ -462,6 +475,7 @@ def prepare_projection_source(source_rgba: Image.Image) -> tuple[np.ndarray, np.
 
     ys, xs = np.where(fg_mask)
     if len(ys) == 0 or len(xs) == 0:
+        y0, y1, x0, x1 = 0, arr.shape[0], 0, arr.shape[1]
         crop_rgb = arr[:, :, :3].copy()
         crop_alpha = np.ones(arr.shape[:2], dtype=np.float32)
     else:
@@ -479,7 +493,26 @@ def prepare_projection_source(source_rgba: Image.Image) -> tuple[np.ndarray, np.
         clean_rgb = crop_rgb[idx[0], idx[1]]
     else:
         clean_rgb = crop_rgb
-    return clean_rgb.astype(np.float32), crop_alpha.astype(np.float32), dist_in
+    return clean_rgb.astype(np.float32), crop_alpha.astype(np.float32), dist_in, (y0, y1, x0, x1)
+
+
+def delight_projection_rgb(clean_rgb: np.ndarray, crop_alpha: np.ndarray) -> np.ndarray:
+    rgb = np.clip(np.asarray(clean_rgb, dtype=np.float32), 0.0, 1.0)
+    lum = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.float32)
+    cmax = rgb.max(axis=2)
+    cmin = rgb.min(axis=2)
+    sat = (cmax - cmin) / np.maximum(cmax, 1e-4)
+
+    sigma = max(14.0, min(rgb.shape[0], rgb.shape[1]) * 0.045)
+    fg_mask = crop_alpha > 0.5
+    fg_f = fg_mask.astype(np.float32)
+    illum = gaussian_filter(lum * fg_f, sigma=sigma) / np.maximum(gaussian_filter(fg_f, sigma=sigma), 1e-3)
+    med_lum = float(np.median(lum[fg_mask])) if fg_mask.any() else 0.5
+    gain = np.clip((med_lum / np.maximum(illum, 0.08)) ** 0.30, 0.80, 1.30)
+
+    emissive_keep = np.clip((sat - 0.40) / 0.25, 0.0, 1.0) * np.clip((cmax - 0.55) / 0.25, 0.0, 1.0)
+    eff_gain = gain * (1.0 - emissive_keep) + emissive_keep
+    return np.clip(rgb * eff_gain[:, :, None], 0.0, 1.0).astype(np.float32)
 
 
 def fit_camera_to_rgba(
@@ -666,8 +699,10 @@ def project_photo_onto_uv_pixels(
     sample_pts: np.ndarray | None = None,
     sample_nrms: np.ndarray | None = None,
     sample_sf3d_rgb: np.ndarray | None = None,
-) -> tuple[np.ndarray, float, float, bool]:
-    clean_rgb, crop_alpha, dist_in = prepare_projection_source(source_rgba)
+    material_id_2d: np.ndarray | None = None,
+) -> tuple[np.ndarray, float, float, bool, np.ndarray | None]:
+    clean_rgb, crop_alpha, dist_in, (y0, y1, x0, x1) = prepare_projection_source(source_rgba)
+    clean_rgb = delight_projection_rgb(clean_rgb, crop_alpha)
     cam = fit_camera_to_rgba(
         mesh,
         clean_rgb,
@@ -677,7 +712,20 @@ def project_photo_onto_uv_pixels(
         sample_nrms=sample_nrms,
     )
     if cam["iou"] < 0.72:
-        return calibrate_albedo_to_source(sf3d_albedo, source_rgba), cam["iou"], 0.0, False
+        return calibrate_albedo_to_source(sf3d_albedo, source_rgba), cam["iou"], 0.0, False, None
+
+    crop_matid = None
+    if material_id_2d is not None:
+        src_w, src_h = source_rgba.size
+        matid_full = np.asarray(material_id_2d, dtype=np.int32)
+        if matid_full.shape != (src_h, src_w):
+            matid_full = np.asarray(
+                Image.fromarray(np.clip(matid_full, 0, 5).astype(np.uint8), mode="L").resize(
+                    (src_w, src_h), Image.Resampling.NEAREST
+                ),
+                dtype=np.int32,
+            )
+        crop_matid = matid_full[y0:y1, x0:x1]
 
     hc, wc = crop_alpha.shape
     max_hw = float(max(hc, wc, 1))
@@ -696,7 +744,7 @@ def project_photo_onto_uv_pixels(
     mesh_ext = float(max(mesh.extents.max(), 1e-4))
     z_tol = 0.045 * mesh_ext
 
-    def eval_projection(pts_w: np.ndarray, nrms_w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def eval_projection(pts_w: np.ndarray, nrms_w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         x_p, y_p, z_cam, cam_dir = project_points_camera(pts_w, cam["az"], cam["el"], cam["roll"], cam["dist"])
         u = ((x_p - cam["cx"]) / cam["span"] * cam["scale_mul"] + cam["shift_x"]) * max_hw + 0.5 * wc
         v = (-(y_p - cam["cy"]) / cam["span"] * cam["scale_mul"] + cam["shift_y"]) * max_hw + 0.5 * hc
@@ -720,12 +768,18 @@ def project_photo_onto_uv_pixels(
             axis=1,
         ).astype(np.float32)
 
+        sampled_matid = None
+        if crop_matid is not None:
+            sampled_matid = np.rint(
+                map_coordinates(crop_matid.astype(np.float32), [v_c, u_c], order=0, mode="nearest")
+            ).astype(np.int32)
+
         w_face = np.clip((facing - 0.18) / 0.42, 0.0, 1.0)
         w_edge = np.clip((edge_dist - 1.0) / 5.0, 0.0, 1.0)
         weight = (w_face * w_edge * z_vis.astype(np.float32)).astype(np.float32)
-        return photo_rgb, weight
+        return photo_rgb, weight, sampled_matid
 
-    photo_rgb, w_photo = eval_projection(gb_world_pos, gb_world_nrm)
+    photo_rgb, w_photo, uv_matid = eval_projection(gb_world_pos, gb_world_nrm)
     sym = detect_symmetry_plane(np.asarray(mesh.vertices, dtype=np.float32))
     w_final = w_photo.copy()
     if sym is not None:
@@ -734,11 +788,17 @@ def project_photo_onto_uv_pixels(
         mir_pos[:, sym_axis] = 2.0 * sym_center - mir_pos[:, sym_axis]
         mir_nrm = gb_world_nrm.copy()
         mir_nrm[:, sym_axis] = -mir_nrm[:, sym_axis]
-        mir_rgb, w_mir = eval_projection(mir_pos, mir_nrm)
+        mir_rgb, w_mir, mir_matid = eval_projection(mir_pos, mir_nrm)
         w_mir_eff = w_mir * 0.92
         use_mir = np.clip((w_mir_eff - w_photo) / 0.25, 0.0, 1.0)[:, None]
         photo_rgb = photo_rgb * (1.0 - use_mir) + mir_rgb * use_mir
+        if uv_matid is not None and mir_matid is not None:
+            take_mir = (use_mir[:, 0] > 0.5) | ((uv_matid == 0) & (mir_matid > 0) & (w_mir_eff > 0.20))
+            uv_matid = np.where(take_mir, mir_matid, uv_matid)
         w_final = np.maximum(w_photo, w_mir_eff)
+
+    if uv_matid is not None:
+        uv_matid = np.where(w_final > 0.25, uv_matid, 0).astype(np.int32)
 
     overlap = w_final > 0.55
     if int(overlap.sum()) >= 256:
@@ -755,7 +815,7 @@ def project_photo_onto_uv_pixels(
         sf3d_cal = calibrate_albedo_to_source(sf3d_albedo, source_rgba)
 
     blended = np.clip(photo_rgb * w_final[:, None] + sf3d_cal * (1.0 - w_final[:, None]), 0.0, 1.0).astype(np.float32)
-    return blended, float(cam["iou"]), float((w_final > 0.3).mean()), sym is not None
+    return blended, float(cam["iou"]), float((w_final > 0.3).mean()), sym is not None, uv_matid
 
 
 def compute_vertex_cavity_ao(mesh: trimesh.Trimesh) -> np.ndarray:
@@ -782,6 +842,248 @@ def compute_vertex_cavity_ao(mesh: trimesh.Trimesh) -> np.ndarray:
     return np.clip(1.0 - cavity * 0.20, 0.80, 1.05).astype(np.float32)
 
 
+def compute_creased_unwelded_normals(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    crease_angle_deg: float = 38.0,
+) -> np.ndarray:
+    num_faces = len(faces)
+    if num_faces == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+
+    verts = np.asarray(vertices, dtype=np.float32)
+    tri_idx = np.asarray(faces, dtype=np.int32)
+    tri = verts[tri_idx]
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    double_area = np.linalg.norm(cross, axis=1).astype(np.float32)
+    face_normals = (cross / np.maximum(double_area[:, None], 1e-8)).astype(np.float32)
+    face_areas = np.maximum(double_area * 0.5, 1e-8).astype(np.float32)
+
+    v_flat = tri_idx.reshape(-1)
+    f_flat = np.repeat(np.arange(num_faces, dtype=np.int32), 3)
+    order = np.argsort(v_flat, kind="mergesort")
+    v_sorted = v_flat[order]
+    f_sorted = f_flat[order]
+    _, start_idx, counts = np.unique(v_sorted, return_index=True, return_counts=True)
+
+    max_d = min(int(counts.max()), 24)
+    nbr_faces = np.full((len(verts), max_d), -1, dtype=np.int32)
+    slot = np.arange(len(v_sorted), dtype=np.int32) - np.repeat(start_idx, counts)
+    keep = slot < max_d
+    nbr_faces[v_sorted[keep], slot[keep]] = f_sorted[keep]
+
+    n_self = face_normals[f_flat]
+    cos_thresh = float(np.cos(np.radians(crease_angle_deg)))
+    acc = np.zeros((len(v_flat), 3), dtype=np.float32)
+
+    for k in range(max_d):
+        nf = nbr_faces[v_flat, k]
+        valid = nf >= 0
+        if not valid.any():
+            continue
+        nf_v = nf[valid]
+        n_nbr = face_normals[nf_v]
+        dots = np.sum(n_self[valid] * n_nbr, axis=1)
+        match = dots >= cos_thresh
+        if match.any():
+            w = face_areas[nf_v[match], None]
+            idx_valid = np.flatnonzero(valid)[match]
+            acc[idx_valid] += n_nbr[match] * w
+
+    norms = np.linalg.norm(acc, axis=1, keepdims=True)
+    safe = norms[:, 0] > 1e-6
+    out = n_self.copy()
+    out[safe] = acc[safe] / norms[safe]
+    return out.astype(np.float32)
+
+
+def synthesize_pbr_detail_maps(
+    albedo_rgb: np.ndarray,
+    base_normal_rgb: np.ndarray | None = None,
+    cavity_ao_map: np.ndarray | None = None,
+    valid_mask: np.ndarray | None = None,
+    base_metallic: float = 0.42,
+    base_roughness: float = 0.48,
+    matid_uv: np.ndarray | None = None,
+    material_regions: dict | None = None,
+) -> tuple[Image.Image, Image.Image, Image.Image | None]:
+    alb = np.clip(np.asarray(albedo_rgb, dtype=np.float32), 0.0, 1.0)
+    lum = (0.299 * alb[:, :, 0] + 0.587 * alb[:, :, 1] + 0.114 * alb[:, :, 2]).astype(np.float32)
+    hp = (lum - gaussian_filter(lum, sigma=6.0)).astype(np.float32)
+
+    regions = material_regions or {}
+    hull_style = str(regions.get("hull", "auto")).strip()
+    if matid_uv is not None and hull_style in ("brushed_titanium", "dark_carbon"):
+        hull_mask = matid_uv == 1
+        h_uv, w_uv = alb.shape[:2]
+        yy_m, xx_m = np.mgrid[0:h_uv, 0:w_uv]
+        if hull_style == "brushed_titanium":
+            grain = (
+                np.sin(yy_m.astype(np.float32) * 1.65) * 0.018
+                + np.sin((yy_m + xx_m * 0.08).astype(np.float32) * 0.9) * 0.010
+            ).astype(np.float32)
+            hp = np.where(hull_mask, hp + grain, hp)
+        else:
+            weave = (
+                np.sin((xx_m + yy_m).astype(np.float32) * 0.65)
+                * np.sin((xx_m - yy_m).astype(np.float32) * 0.65)
+                * 0.022
+            ).astype(np.float32)
+            hp = np.where(hull_mask, hp + weave, hp)
+
+    gx = (sobel(hp, axis=1) * 1.45).astype(np.float32)
+    gy = (sobel(hp, axis=0) * 1.45).astype(np.float32)
+
+    if valid_mask is not None:
+        inner_mask = binary_erosion(np.asarray(valid_mask, dtype=bool), iterations=2)
+        gx = np.where(inner_mask, gx, 0.0)
+        gy = np.where(inner_mask, gy, 0.0)
+
+    det_stack = np.stack([-gx, gy, np.ones_like(gx)], axis=-1)
+    det_norm = np.linalg.norm(det_stack, axis=-1, keepdims=True)
+    n_det = (det_stack / np.maximum(det_norm, 1e-6)).astype(np.float32)
+
+    if base_normal_rgb is not None:
+        n_base_raw = np.asarray(base_normal_rgb, dtype=np.float32) * 2.0 - 1.0
+        n_base_len = np.linalg.norm(n_base_raw, axis=-1, keepdims=True)
+        n_base = (n_base_raw / np.maximum(n_base_len, 1e-6)).astype(np.float32)
+        t = n_base + np.array([0.0, 0.0, 1.0], dtype=np.float32)
+        u = np.stack([-n_det[:, :, 0], -n_det[:, :, 1], n_det[:, :, 2]], axis=-1)
+        tu = np.sum(t * u, axis=-1, keepdims=True) / np.maximum(t[:, :, 2:3], 1e-4)
+        n_blend = t * tu - u
+        n_blend_len = np.linalg.norm(n_blend, axis=-1, keepdims=True)
+        n_out = (n_blend / np.maximum(n_blend_len, 1e-6)).astype(np.float32)
+    else:
+        n_out = n_det
+
+    normal_u8 = np.clip((n_out * 0.5 + 0.5) * 255.0, 0.0, 255.0).astype(np.uint8)
+    normal_img = Image.fromarray(normal_u8, mode="RGB")
+
+    cmax = alb.max(axis=2)
+    cmin = alb.min(axis=2)
+    sat = (cmax - cmin) / np.maximum(cmax, 1e-4)
+    val = cmax
+    edge = np.clip(np.hypot(gx, gy) * 1.8, 0.0, 1.0)
+    ao = np.asarray(cavity_ao_map, dtype=np.float32) if cavity_ao_map is not None else np.ones(alb.shape[:2], dtype=np.float32)
+    crevice = np.clip((1.0 - ao) * 4.5, 0.0, 1.0)
+    dark_seam = np.clip((-hp) * 5.5, 0.0, 1.0)
+    neutral = np.clip(1.0 - sat * 1.8, 0.0, 1.0)
+    glass = gaussian_filter(((val < 0.26) & (sat < 0.35) & (edge < 0.25) & (crevice < 0.35)).astype(np.float32), sigma=1.2)
+
+    rough_base = float(np.clip(base_roughness, 0.36, 0.66))
+    rough = rough_base + 0.28 * crevice + 0.18 * dark_seam - 0.14 * edge * neutral
+    rough = rough * (1.0 - 0.72 * glass) + 0.16 * (0.72 * glass)
+    rough = np.clip(rough, 0.14, 0.92)
+
+    metal_base = float(np.clip(base_metallic, 0.22, 0.56))
+    metal = metal_base + 0.18 * neutral + 0.15 * edge * neutral - 0.24 * crevice - 0.15 * sat - 0.25 * glass
+    metal = np.clip(metal, 0.06, 0.85)
+    occ = np.clip(ao, 0.55, 1.0)
+
+    glow_score = np.clip((sat - 0.42) / 0.30, 0.0, 1.0) * np.clip((val - 0.55) / 0.30, 0.0, 1.0)
+
+    if matid_uv is not None:
+        m_hull = matid_uv == 1
+        if hull_style == "brushed_titanium":
+            metal = np.where(m_hull, metal * 0.30 + 0.64 * 0.70, metal)
+            rough = np.where(m_hull, rough * 0.35 + 0.36 * 0.65, rough)
+        elif hull_style == "matte_ceramic":
+            metal = np.where(m_hull, metal * 0.25 + 0.14 * 0.75, metal)
+            rough = np.where(m_hull, rough * 0.25 + 0.70 * 0.75, rough)
+        elif hull_style == "dark_carbon":
+            metal = np.where(m_hull, metal * 0.30 + 0.28 * 0.70, metal)
+            rough = np.where(m_hull, rough * 0.30 + 0.54 * 0.70, rough)
+        elif hull_style == "weathered_steel":
+            metal = np.where(m_hull, metal * 0.30 + 0.72 * 0.70, metal)
+            rough = np.where(m_hull, rough * 0.35 + 0.48 * 0.65, rough)
+
+        m_glass = matid_uv == 2
+        if str(regions.get("cockpit", "auto")).strip() == "gold_foil":
+            metal = np.where(m_glass, metal * 0.20 + 0.80 * 0.80, metal)
+            rough = np.where(m_glass, rough * 0.20 + 0.20 * 0.80, rough)
+        else:
+            metal = np.where(m_glass, metal * 0.25 + 0.22 * 0.75, metal)
+            rough = np.where(m_glass, rough * 0.20 + 0.14 * 0.80, rough)
+
+        m_mech = matid_uv == 3
+        metal = np.where(m_mech, metal * 0.30 + 0.34 * 0.70, metal)
+        rough = np.where(m_mech, rough * 0.25 + 0.78 * 0.75, rough)
+
+        m_accent = matid_uv == 4
+        if str(regions.get("accent", "auto")).strip() == "copper":
+            metal = np.where(m_accent, metal * 0.20 + 0.76 * 0.80, metal)
+            rough = np.where(m_accent, rough * 0.25 + 0.34 * 0.75, rough)
+        else:
+            metal = np.where(m_accent, metal * 0.35 + 0.46 * 0.65, metal)
+            rough = np.where(m_accent, rough * 0.35 + 0.42 * 0.65, rough)
+
+        m_emit = matid_uv == 5
+        glow_score = np.where(m_emit, np.maximum(glow_score, 0.92), glow_score * 0.45)
+
+    rough = np.clip(rough, 0.14, 0.92)
+    metal = np.clip(metal, 0.06, 0.85)
+    mr_u8 = np.clip(np.stack([occ, rough, metal], axis=-1) * 255.0, 0.0, 255.0).astype(np.uint8)
+    mr_img = Image.fromarray(mr_u8, mode="RGB")
+
+    if valid_mask is not None:
+        glow_score = glow_score * np.asarray(valid_mask, dtype=np.float32)
+    emissive = alb * (glow_score[:, :, None] ** 1.35)
+    emissive = np.clip(emissive * 0.85 + gaussian_filter(emissive, sigma=(2.2, 2.2, 0)) * 0.45, 0.0, 1.0)
+    emissive_img = None
+    if float(emissive.max()) > 0.08:
+        emissive_img = Image.fromarray(np.clip(emissive * 255.0, 0.0, 255.0).astype(np.uint8), mode="RGB")
+
+    return normal_img, mr_img, emissive_img
+
+
+def compute_unwelded_tangents(
+    verts_unwelded: np.ndarray,
+    uvs: np.ndarray,
+    normals_unwelded: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    if len(verts_unwelded) == 0:
+        return np.zeros((0, 3), dtype=np.float32), np.ones((0,), dtype=np.float32)
+    tri_p = verts_unwelded.reshape(-1, 3, 3)
+    tri_uv = uvs.reshape(-1, 3, 2)
+    e1 = tri_p[:, 1] - tri_p[:, 0]
+    e2 = tri_p[:, 2] - tri_p[:, 0]
+    du1 = tri_uv[:, 1, 0] - tri_uv[:, 0, 0]
+    dv1 = tri_uv[:, 1, 1] - tri_uv[:, 0, 1]
+    du2 = tri_uv[:, 2, 0] - tri_uv[:, 0, 0]
+    dv2 = tri_uv[:, 2, 1] - tri_uv[:, 0, 1]
+    det = du1 * dv2 - du2 * dv1
+    safe_det = np.where(np.abs(det) > 1e-8, det, 1.0)
+    tri_t = ((e1 * dv2[:, None] - e2 * dv1[:, None]) / safe_det[:, None]).astype(np.float32)
+    tri_b = ((e2 * du1[:, None] - e1 * du2[:, None]) / safe_det[:, None]).astype(np.float32)
+
+    t_flat = np.repeat(tri_t, 3, axis=0)
+    b_flat = np.repeat(tri_b, 3, axis=0)
+    n = normals_unwelded
+    t_orth = t_flat - n * np.sum(n * t_flat, axis=1, keepdims=True)
+    t_len = np.linalg.norm(t_orth, axis=1, keepdims=True)
+    bad = t_len[:, 0] < 1e-6
+    if bad.any():
+        ref = np.where(np.abs(n[bad, 1:2]) > 0.9, np.array([[1.0, 0.0, 0.0]], dtype=np.float32), np.array([[0.0, 1.0, 0.0]], dtype=np.float32))
+        t_orth[bad] = np.cross(n[bad], ref)
+        t_len = np.linalg.norm(t_orth, axis=1, keepdims=True)
+    t_unit = (t_orth / np.maximum(t_len, 1e-6)).astype(np.float32)
+    handedness = np.where(np.sum(np.cross(n, t_unit) * b_flat, axis=1) < 0.0, -1.0, 1.0).astype(np.float32)
+    return t_unit, handedness
+
+
+def blend_tangent_normals_rnm(base_rgb: np.ndarray, detail_rgb: np.ndarray) -> np.ndarray:
+    n_b_raw = np.asarray(base_rgb, dtype=np.float32) * 2.0 - 1.0
+    n_b = n_b_raw / np.maximum(np.linalg.norm(n_b_raw, axis=-1, keepdims=True), 1e-6)
+    n_d_raw = np.asarray(detail_rgb, dtype=np.float32) * 2.0 - 1.0
+    n_d = n_d_raw / np.maximum(np.linalg.norm(n_d_raw, axis=-1, keepdims=True), 1e-6)
+    t = n_b + np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    u = np.stack([-n_d[:, :, 0], -n_d[:, :, 1], n_d[:, :, 2]], axis=-1)
+    tu = np.sum(t * u, axis=-1, keepdims=True) / np.maximum(t[:, :, 2:3], 1e-4)
+    out = t * tu - u
+    out = out / np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-6)
+    return np.clip(out * 0.5 + 0.5, 0.0, 1.0).astype(np.float32)
+
+
 def bake_sf3d_triplane_onto_mesh(
     sf3d_model,
     scene_codes,
@@ -794,6 +1096,10 @@ def bake_sf3d_triplane_onto_mesh(
     ref_mesh_faces: np.ndarray | None = None,
     export_gltf_verts: np.ndarray | None = None,
     source_rgba: Image.Image | None = None,
+    material_id_2d: np.ndarray | None = None,
+    material_regions: dict | None = None,
+    highpoly_gltf_verts: np.ndarray | None = None,
+    highpoly_faces: np.ndarray | None = None,
 ) -> tuple[trimesh.Trimesh, Image.Image]:
     from sf3d.models.mesh import Mesh
     from sf3d.models.utils import convert_data, dilate_fill, float32_to_uint8_np, normalize
@@ -866,7 +1172,8 @@ def bake_sf3d_triplane_onto_mesh(
         wao_t = torch.from_numpy(ao_unwelded).to(sf3d_model.device, dtype=torch.float32)
         gb_world_pos = sf3d_model.baker.interpolate(wpos_t, rast, sf3d_mesh.t_pos_idx)[bake_mask].detach().cpu().numpy().astype(np.float32)
         gb_world_nrm = F.normalize(sf3d_model.baker.interpolate(wnrm_t, rast, sf3d_mesh.t_pos_idx)[bake_mask], dim=-1).detach().cpu().numpy().astype(np.float32)
-        gb_ao = sf3d_model.baker.interpolate(wao_t, rast, sf3d_mesh.t_pos_idx)[bake_mask][:, :1].detach().cpu().numpy().astype(np.float32)
+        ao_interp = sf3d_model.baker.interpolate(wao_t, rast, sf3d_mesh.t_pos_idx)
+        gb_ao = ao_interp[bake_mask][:, :1].detach().cpu().numpy().astype(np.float32)
 
         sample_sf3d_rgb = None
         sample_pts = None
@@ -877,7 +1184,8 @@ def bake_sf3d_triplane_onto_mesh(
             q_pos_np = gb_pos.detach().cpu().numpy().astype(np.float32)
             q_nrm_np = gb_nrm.detach().cpu().numpy().astype(np.float32)
             query_6d = np.hstack([q_pos_np, q_nrm_np * normal_weight]).astype(np.float32)
-            dists, nn_idx = kd_tree.query(query_6d, k=8, workers=-1)
+            k_sf3d = 4 if bake_resolution >= 2048 else 8
+            dists, nn_idx = kd_tree.query(query_6d, k=k_sf3d, workers=-1)
             weights = 1.0 / np.square(dists + 1e-3)
             weights = (weights / np.maximum(weights.sum(axis=1, keepdims=True), 1e-8)).astype(np.float32)
             albedo_fg_np = (ref_albedo[nn_idx] * weights[:, :, None]).sum(axis=1).astype(np.float32)
@@ -918,8 +1226,9 @@ def bake_sf3d_triplane_onto_mesh(
             metallic_val = float(decoded["metallic"].squeeze().cpu().item())
             roughness_val = float(decoded["roughness"].squeeze().cpu().item())
 
+        uv_matid_fg = None
         if source_rgba is not None and len(albedo_fg_np) > 0:
-            albedo_fg_np, _, _, _ = project_photo_onto_uv_pixels(
+            albedo_fg_np, _, _, _, uv_matid_fg = project_photo_onto_uv_pixels(
                 welded_gltf_mesh,
                 gb_world_pos,
                 gb_world_nrm,
@@ -928,6 +1237,7 @@ def bake_sf3d_triplane_onto_mesh(
                 sample_pts=sample_pts,
                 sample_nrms=sample_nrms,
                 sample_sf3d_rgb=sample_sf3d_rgb,
+                material_id_2d=material_id_2d,
             )
 
         if len(albedo_fg_np) > 0:
@@ -982,37 +1292,148 @@ def bake_sf3d_triplane_onto_mesh(
         faces_unwelded = convert_data(sf3d_mesh.t_pos_idx).astype(np.int32)
         uvs_np = convert_data(sf3d_mesh.v_tex).astype(np.float32)
 
-        albedo_img = Image.fromarray(float32_to_uint8_np(convert_data(uv_padding(mat_out["albedo"])))).convert("RGB")
+        ao_tex = torch.zeros(
+            bake_resolution,
+            bake_resolution,
+            3,
+            dtype=torch.float32,
+            device=sf3d_model.device,
+        )
+        ao_tex[bake_mask] = ao_interp[bake_mask]
+        ao_padded_np = convert_data(uv_padding(ao_tex))[..., 0].astype(np.float32)
+        ao_uv_np = np.where(ao_padded_np > 0.0, ao_padded_np, 1.0).astype(np.float32)
+        valid_mask_np = bake_mask.detach().cpu().numpy().astype(bool)
+
+        matid_uv_np = None
+        if uv_matid_fg is not None and len(uv_matid_fg) == int(valid_mask_np.sum()):
+            raw_matid_map = np.zeros((bake_resolution, bake_resolution), dtype=np.int32)
+            raw_matid_map[valid_mask_np] = uv_matid_fg
+            if valid_mask_np.any() and not valid_mask_np.all():
+                d_idx = distance_transform_edt(~valid_mask_np, return_distances=False, return_indices=True)
+                matid_uv_np = raw_matid_map[d_idx[0], d_idx[1]].astype(np.int32)
+            else:
+                matid_uv_np = raw_matid_map
+
+        albedo_padded_np = convert_data(uv_padding(mat_out["albedo"])).astype(np.float32)
+        albedo_img = Image.fromarray(float32_to_uint8_np(albedo_padded_np)).convert("RGB")
         metallic = metallic_val
         roughness = roughness_val
 
-        bump_img = None
+        bump_padded_np = None
         if mat_out.get("bump") is not None:
-            bump_np = convert_data(uv_padding(mat_out["bump"]))
-            bump_up = np.ones_like(bump_np)
-            bump_up[..., :2] = 0.5
-            bump_up[..., 2:] = 1.0
-            bump_img = Image.fromarray(
-                float32_to_uint8_np(
-                    bump_np,
-                    dither=True,
-                    dither_mask=np.all(bump_np == bump_up, axis=-1, keepdims=True).astype(np.float32),
-                )
-            ).convert("RGB")
+            bump_padded_np = convert_data(uv_padding(mat_out["bump"])).astype(np.float32)
+
+        if (
+            highpoly_gltf_verts is not None
+            and highpoly_faces is not None
+            and len(highpoly_faces) > len(welded_faces)
+            and len(gb_world_pos) > 0
+        ):
+            hp_mesh = trimesh.Trimesh(
+                vertices=np.asarray(highpoly_gltf_verts, dtype=np.float32),
+                faces=np.asarray(highpoly_faces, dtype=np.int32),
+                process=False,
+            )
+            if len(hp_mesh.faces) > 0:
+                hp_radial = np.sum(hp_mesh.face_normals * (hp_mesh.triangles_center - hp_mesh.centroid), axis=1)
+                if float(hp_radial.mean()) < 0:
+                    hp_mesh.invert()
+            hp_verts = np.asarray(hp_mesh.vertices, dtype=np.float32)
+            hp_nrms = np.asarray(hp_mesh.vertex_normals, dtype=np.float32)
+            hp_nrms = (hp_nrms / np.maximum(np.linalg.norm(hp_nrms, axis=1, keepdims=True), 1e-6)).astype(np.float32)
+            hp_tree = cKDTree(np.hstack([hp_verts, hp_nrms * 0.14]).astype(np.float32))
+            hp_dists, hp_idx = hp_tree.query(
+                np.hstack([gb_world_pos, gb_world_nrm * 0.14]).astype(np.float32),
+                k=4,
+                workers=-1,
+            )
+            hp_weights = 1.0 / np.square(hp_dists + 1e-3)
+            hp_weights = (hp_weights / np.maximum(hp_weights.sum(axis=1, keepdims=True), 1e-8)).astype(np.float32)
+            hp_nrm_w = (hp_nrms[hp_idx] * hp_weights[:, :, None]).sum(axis=1).astype(np.float32)
+            hp_nrm_w = (hp_nrm_w / np.maximum(np.linalg.norm(hp_nrm_w, axis=1, keepdims=True), 1e-6)).astype(np.float32)
+            hp_dot = np.sum(hp_nrm_w * gb_world_nrm, axis=1, keepdims=True)
+            hp_blend = np.clip((hp_dot - 0.25) / 0.45, 0.0, 1.0)
+            hp_nrm_w = gb_world_nrm * (1.0 - hp_blend) + hp_nrm_w * hp_blend
+            hp_nrm_w = (hp_nrm_w / np.maximum(np.linalg.norm(hp_nrm_w, axis=1, keepdims=True), 1e-6)).astype(np.float32)
+
+            world_tng_unwelded, world_hand_unwelded = compute_unwelded_tangents(
+                world_pos_unwelded, uvs_np, world_nrm_unwelded
+            )
+            wtng_t = torch.from_numpy(world_tng_unwelded).to(sf3d_model.device, dtype=torch.float32)
+            whand_t = torch.from_numpy(np.repeat(world_hand_unwelded[:, None], 3, axis=1)).to(
+                sf3d_model.device, dtype=torch.float32
+            )
+            gb_wtng = (
+                sf3d_model.baker.interpolate(wtng_t, rast, sf3d_mesh.t_pos_idx)[bake_mask]
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float32)
+            )
+            gb_whand = (
+                sf3d_model.baker.interpolate(whand_t, rast, sf3d_mesh.t_pos_idx)[bake_mask][:, :1]
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float32)
+            )
+            gb_wtng = gb_wtng - gb_world_nrm * np.sum(gb_world_nrm * gb_wtng, axis=1, keepdims=True)
+            gb_wtng = (gb_wtng / np.maximum(np.linalg.norm(gb_wtng, axis=1, keepdims=True), 1e-6)).astype(np.float32)
+            gb_wbtng = np.cross(gb_world_nrm, gb_wtng) * np.where(gb_whand < 0.0, -1.0, 1.0)
+            gb_wbtng = (gb_wbtng / np.maximum(np.linalg.norm(gb_wbtng, axis=1, keepdims=True), 1e-6)).astype(np.float32)
+
+            hp_tan_np = np.stack(
+                [
+                    np.sum(hp_nrm_w * gb_wtng, axis=1),
+                    np.sum(hp_nrm_w * gb_wbtng, axis=1),
+                    np.sum(hp_nrm_w * gb_world_nrm, axis=1),
+                ],
+                axis=1,
+            )
+            hp_tan_np = np.clip(hp_tan_np * 0.5 + 0.5, 0.0, 1.0).astype(np.float32)
+            hp_tex = torch.zeros(
+                bake_resolution,
+                bake_resolution,
+                3,
+                dtype=torch.float32,
+                device=sf3d_model.device,
+            )
+            hp_tex[bake_mask] = torch.from_numpy(hp_tan_np).to(sf3d_model.device, dtype=torch.float32)
+            hp_bump_np = convert_data(uv_padding(hp_tex)).astype(np.float32)
+            if bump_padded_np is not None:
+                bump_padded_np = blend_tangent_normals_rnm(bump_padded_np, hp_bump_np)
+            else:
+                bump_padded_np = hp_bump_np
+
+        normal_img, mr_img, emissive_img = synthesize_pbr_detail_maps(
+            albedo_padded_np,
+            base_normal_rgb=bump_padded_np,
+            cavity_ao_map=ao_uv_np,
+            valid_mask=valid_mask_np,
+            base_metallic=metallic,
+            base_roughness=roughness,
+            matid_uv=matid_uv_np,
+            material_regions=material_regions,
+        )
 
     if torch.backends.mps.is_available():
         torch.mps.empty_cache()
 
     verts_gltf = world_pos_unwelded.astype(np.float32)
-    normals_gltf = world_nrm_unwelded.astype(np.float32)
+    normals_gltf = compute_creased_unwelded_normals(welded_gltf_verts, welded_faces, crease_angle_deg=38.0)
 
-    material = trimesh.visual.material.PBRMaterial(
-        baseColorTexture=albedo_img,
-        normalTexture=bump_img,
-        metallicFactor=max(0.15, min(0.62, metallic)),
-        roughnessFactor=max(0.38, min(0.78, roughness)),
-        doubleSided=True,
-    )
+    mat_kwargs = {
+        "baseColorTexture": albedo_img,
+        "normalTexture": normal_img,
+        "metallicRoughnessTexture": mr_img,
+        "metallicFactor": 1.0,
+        "roughnessFactor": 1.0,
+        "doubleSided": True,
+    }
+    if emissive_img is not None:
+        mat_kwargs["emissiveTexture"] = emissive_img
+        mat_kwargs["emissiveFactor"] = [1.0, 1.0, 1.0]
+    material = trimesh.visual.material.PBRMaterial(**mat_kwargs)
     out_mesh = trimesh.Trimesh(
         vertices=verts_gltf,
         faces=faces_unwelded,
@@ -1067,6 +1488,8 @@ def generate_sf3d_mesh_and_texture(
     rgba_image: Image.Image,
     target_faces: int,
     bake_resolution: int = 1024,
+    material_id_2d: np.ndarray | None = None,
+    material_regions: dict | None = None,
 ) -> tuple[trimesh.Trimesh, Image.Image]:
     sf3d_model = get_sf3d_pipeline()
     scene_codes, global_dict = run_sf3d_triplane_encoding(sf3d_model, rgba_image)
@@ -1087,6 +1510,8 @@ def generate_sf3d_mesh_and_texture(
         ref_mesh_verts=raw_verts,
         ref_mesh_faces=raw_faces,
         source_rgba=rgba_image,
+        material_id_2d=material_id_2d,
+        material_regions=material_regions,
     )
 
 
@@ -1103,6 +1528,11 @@ def clean_trimesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
 
     if isinstance(mesh, trimesh.Scene):
         mesh = trimesh.util.concatenate(list(mesh.geometry.values()))
+
+    if len(mesh.faces) > 0:
+        components = mesh.split(only_watertight=False)
+        if len(components) > 1:
+            mesh = max(components, key=lambda part: len(part.faces))
 
     return mesh
 
@@ -1396,13 +1826,33 @@ def apply_baked_texture(mesh: trimesh.Trimesh, rgba_image: Image.Image) -> tuple
             base_mesh.invert()
 
     albedo = build_inpainted_albedo_texture(rgba_image, size=1024)
-    u_verts, u_faces, u_normals, u_uvs = compute_semantic_triplanar_uvs(base_mesh)
-    material = trimesh.visual.material.PBRMaterial(
-        baseColorTexture=albedo,
-        metallicFactor=0.48,
-        roughnessFactor=0.36,
-        doubleSided=True,
+    u_verts, u_faces, _, u_uvs = compute_semantic_triplanar_uvs(base_mesh)
+    u_normals = compute_creased_unwelded_normals(
+        np.asarray(base_mesh.vertices, dtype=np.float32),
+        np.asarray(base_mesh.faces, dtype=np.int32),
+        crease_angle_deg=38.0,
     )
+    albedo_np = np.asarray(albedo, dtype=np.float32) / 255.0
+    normal_img, mr_img, emissive_img = synthesize_pbr_detail_maps(
+        albedo_np,
+        base_normal_rgb=None,
+        cavity_ao_map=None,
+        valid_mask=None,
+        base_metallic=0.48,
+        base_roughness=0.40,
+    )
+    mat_kwargs = {
+        "baseColorTexture": albedo,
+        "normalTexture": normal_img,
+        "metallicRoughnessTexture": mr_img,
+        "metallicFactor": 1.0,
+        "roughnessFactor": 1.0,
+        "doubleSided": True,
+    }
+    if emissive_img is not None:
+        mat_kwargs["emissiveTexture"] = emissive_img
+        mat_kwargs["emissiveFactor"] = [1.0, 1.0, 1.0]
+    material = trimesh.visual.material.PBRMaterial(**mat_kwargs)
     out_mesh = trimesh.Trimesh(
         vertices=u_verts,
         faces=u_faces,
@@ -1423,6 +1873,113 @@ TEXTURE_RE = re.compile(
 )
 ANATOMY_RE = re.compile(r"(rear\s+stern|rear\s+tail|facing\s+backward|tucked\s+at\s+the\s+back)", re.IGNORECASE)
 
+MATID_PALETTE = np.array(
+    [
+        [0, 0, 0],
+        [148, 163, 184],
+        [56, 189, 248],
+        [71, 85, 105],
+        [245, 158, 11],
+        [0, 245, 212],
+    ],
+    dtype=np.uint8,
+)
+
+REGION_PROMPT_PHRASES = {
+    "hull": {
+        "brushed_titanium": "hull armor in silver-grey brushed titanium metal plates",
+        "matte_ceramic": "hull armor in matte off-white composite ceramic plating",
+        "dark_carbon": "hull armor in dark matte stealth carbon fiber panels",
+        "weathered_steel": "hull armor in heavy weathered gunmetal steel plating",
+    },
+    "cockpit": {
+        "dark_glass": "cockpit canopy in dark reflective obsidian glass",
+        "cyan_visor": "cockpit canopy in translucent glowing cyan armored glass",
+        "gold_foil": "cockpit visor and sensor bay in gold thermal foil plating",
+    },
+    "thruster": {
+        "cyan_plasma": "rear thrusters glowing bright cyan blue plasma",
+        "orange_flame": "rear thrusters glowing hot amber orange exhaust",
+        "violet_ion": "rear thrusters glowing deep violet purple ion beam",
+    },
+    "accent": {
+        "amber": "tactical amber yellow hull trim stripes",
+        "crimson": "tactical crimson red hull markings and stripes",
+        "copper": "exposed copper metallic radiator pipes and trim",
+    },
+}
+
+
+def apply_region_material_prompt(prompt: str, regions: dict | None) -> str:
+    if not regions or not isinstance(regions, dict) or TEXTURE_RE.search(prompt):
+        return prompt
+    parts = []
+    for key in ("hull", "cockpit", "thruster", "accent"):
+        val = str(regions.get(key, "auto")).strip()
+        if val and val != "auto":
+            phrase = REGION_PROMPT_PHRASES.get(key, {}).get(val)
+            if phrase:
+                parts.append(phrase)
+    if not parts:
+        return prompt
+    return f"{prompt}, {', '.join(parts)}"[:2000]
+
+
+def generate_material_id_map(pil_image: Image.Image) -> Image.Image:
+    arr = np.asarray(pil_image.convert("RGBA"), dtype=np.float32) / 255.0
+    alpha = arr[:, :, 3]
+    rgb = arr[:, :, :3]
+    if float(alpha.min()) < 250.0 / 255.0:
+        fg = alpha > (30.0 / 255.0)
+    else:
+        border = np.concatenate([rgb[0, :], rgb[-1, :], rgb[:, 0], rgb[:, -1]], axis=0)
+        bg_rgb = np.median(border, axis=0)
+        fg = np.linalg.norm(rgb - bg_rgb, axis=2) > (18.0 / 255.0)
+        fg = binary_fill_holes(fg)
+    if not fg.any():
+        fg = np.ones(arr.shape[:2], dtype=bool)
+
+    cmax = rgb.max(axis=2)
+    cmin = rgb.min(axis=2)
+    sat = (cmax - cmin) / np.maximum(cmax, 1e-4)
+    val = cmax
+    lum = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.float32)
+    edge = np.hypot(sobel(lum, axis=1), sobel(lum, axis=0)).astype(np.float32)
+
+    is_emissive = fg & (sat > 0.45) & (val > 0.58)
+    is_accent = fg & ~is_emissive & (sat > 0.30) & (val >= 0.25)
+    is_glass = fg & ~is_emissive & ~is_accent & (val < 0.27) & (sat < 0.38) & (edge < 0.35)
+    is_mech = fg & ~is_emissive & ~is_accent & ~is_glass & ((val < 0.42) | (edge > 0.48))
+    is_hull = fg & ~is_emissive & ~is_accent & ~is_glass & ~is_mech
+
+    scores = np.stack(
+        [
+            gaussian_filter(is_hull.astype(np.float32), sigma=1.1),
+            gaussian_filter(is_glass.astype(np.float32), sigma=1.1),
+            gaussian_filter(is_mech.astype(np.float32), sigma=1.1),
+            gaussian_filter(is_accent.astype(np.float32), sigma=1.1),
+            gaussian_filter(is_emissive.astype(np.float32), sigma=1.1),
+        ],
+        axis=0,
+    )
+    fg_cls = (np.argmax(scores, axis=0) + 1).astype(np.int32)
+    cls_map = np.where(fg, fg_cls, 0).astype(np.int32)
+
+    out_rgba = np.zeros((arr.shape[0], arr.shape[1], 4), dtype=np.uint8)
+    out_rgba[:, :, :3] = MATID_PALETTE[cls_map]
+    out_rgba[:, :, 3] = np.where(fg, 255, 0).astype(np.uint8)
+    return Image.fromarray(out_rgba, mode="RGBA")
+
+
+def decode_material_id_image(matid_img: Image.Image) -> np.ndarray:
+    arr = np.asarray(matid_img.convert("RGBA"), dtype=np.int32)
+    fg = arr[:, :, 3] > 64
+    rgb = arr[:, :, :3][:, :, None, :]
+    pal = MATID_PALETTE[1:6].astype(np.int32)[None, None, :, :]
+    dist2 = np.sum((rgb - pal) ** 2, axis=-1)
+    nearest = (np.argmin(dist2, axis=-1) + 1).astype(np.int32)
+    return np.where(fg, nearest, 0).astype(np.int32)
+
 
 def enforce_vehicle_anatomy_prompt(prompt: str, enabled: bool = True) -> str:
     if not enabled:
@@ -1441,7 +1998,9 @@ def generate_2d_image(body: dict) -> dict:
     prompt = str(body.get("prompt", "")).strip()[:2000]
     if not prompt:
         raise ValueError("Write a prompt first.")
+    material_regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else {}
     effective_prompt = enforce_vehicle_anatomy_prompt(prompt, bool(body.get("anatomy_guard", True)))
+    effective_prompt = apply_region_material_prompt(effective_prompt, material_regions)
     w = int(body.get("width", 512))
     h = int(body.get("height", 512))
     if not (256 <= w <= 2048 and 256 <= h <= 2048 and w % 64 == 0 and h % 64 == 0):
@@ -1452,6 +2011,7 @@ def generate_2d_image(body: dict) -> dict:
 
     item_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{seed}"
     filename = f"{item_id}.png"
+    matid_name = f"{item_id}.matid.png"
     out_path = OUT / filename
 
     with GPU_LOCK:
@@ -1488,12 +2048,18 @@ def generate_2d_image(body: dict) -> dict:
             engine_name = "Z-Image-Turbo (qint8 MPS)"
         secs = round(time.time() - t0, 2)
 
+    with Image.open(out_path) as gen_img:
+        matid_img = generate_material_id_map(gen_img)
+        matid_img.save(OUT / matid_name)
+
     meta = {
         "id": item_id,
         "mode": "txt2img",
         "name": filename,
         "url": f"/outputs/{filename}",
         "image_url": f"/outputs/{filename}",
+        "matid_url": f"/outputs/{matid_name}",
+        "material_regions": material_regions,
         "prompt": prompt,
         "width": w,
         "height": h,
@@ -1537,6 +2103,35 @@ def resolve_input_image(body: dict, item_id: str) -> tuple[Image.Image, str]:
     raise ValueError("Provide an uploaded image, sample_name, or source_url.")
 
 
+def resolve_material_id_2d(body: dict, source_image_url: str, item_id: str) -> tuple[np.ndarray | None, str | None]:
+    matid_b64 = body.get("matid_base64")
+    if matid_b64:
+        if "," in matid_b64:
+            matid_b64 = matid_b64.split(",", 1)[1]
+        raw_bytes = base64.b64decode(matid_b64)
+        pil_matid = Image.open(io.BytesIO(raw_bytes))
+        matid_name = f"{item_id}.matid.png"
+        pil_matid.save(OUT / matid_name)
+        return decode_material_id_image(pil_matid), f"/outputs/{matid_name}"
+
+    matid_url = str(body.get("matid_url", "")).strip()
+    if matid_url.startswith("/outputs/"):
+        fname = matid_url[len("/outputs/") :]
+        if SAFE_NAME.match(fname) and (OUT / fname).is_file():
+            with Image.open(OUT / fname) as m_img:
+                return decode_material_id_image(m_img), matid_url
+
+    if source_image_url.startswith("/outputs/"):
+        fname = source_image_url[len("/outputs/") :]
+        stem = fname[:-len(".source.png")] if fname.endswith(".source.png") else Path(fname).stem
+        candidate = OUT / f"{stem}.matid.png"
+        if SAFE_NAME.match(candidate.name) and candidate.is_file():
+            with Image.open(candidate) as m_img:
+                return decode_material_id_image(m_img), f"/outputs/{candidate.name}"
+
+    return None, None
+
+
 def generate_3d_mesh(body: dict) -> dict:
     steps = max(1, min(int(body.get("steps", 5)), 30))
     octree_resolution = max(128, min(int(body.get("octree_resolution", 256)), 384))
@@ -1547,11 +2142,14 @@ def generate_3d_mesh(body: dict) -> dict:
     prompt = str(body.get("prompt", "")).strip()[:2000]
     mode = str(body.get("mode", "img23d"))
     engine_3d = str(body.get("engine_3d", "hunyuan_sf3d")).strip()
-    if engine_3d not in ("hunyuan_sf3d", "sf3d", "hunyuan_pbr"):
+    if engine_3d not in ("hunyuan_sf3d", "hunyuan2_sf3d", "sf3d", "hunyuan_pbr"):
         engine_3d = "hunyuan_sf3d"
+    hy_variant = "v2" if engine_3d == "hunyuan2_sf3d" else "mini"
+    material_regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else {}
 
     item_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{seed}"
     pil_image, source_image_url = resolve_input_image(body, item_id)
+    material_id_2d, matid_url = resolve_material_id_2d(body, source_image_url, item_id)
 
     rgba_name = f"{item_id}.rgba.png"
     tex_name = f"{item_id}.texture.png"
@@ -1574,6 +2172,12 @@ def generate_3d_mesh(body: dict) -> dict:
                 rgba_image = pil_image.convert("RGBA")
 
             rgba_image.save(OUT / rgba_name)
+            if material_id_2d is None:
+                auto_matid = generate_material_id_map(rgba_image)
+                auto_matid_name = f"{item_id}.matid.png"
+                auto_matid.save(OUT / auto_matid_name)
+                material_id_2d = decode_material_id_image(auto_matid)
+                matid_url = f"/outputs/{auto_matid_name}"
             unload_models(hunyuan=False, sf3d=False, rembg=True, zimage=False)
 
             if engine_3d == "sf3d":
@@ -1581,13 +2185,16 @@ def generate_3d_mesh(body: dict) -> dict:
                     rgba_image,
                     target_faces=target_faces,
                     bake_resolution=1024,
+                    material_id_2d=material_id_2d,
+                    material_regions=material_regions,
                 )
                 engine_label = "SF3D (Stable Fast 3D 3.75G)"
             else:
-                pipeline = get_hunyuan_pipeline()
+                hunyuan_rgba = prepare_square_rgba(rgba_image, target_size=1024)
+                pipeline = get_hunyuan_pipeline(variant_key=hy_variant)
                 try:
                     mesh = pipeline(
-                        image=rgba_image,
+                        image=hunyuan_rgba,
                         num_inference_steps=steps,
                         octree_resolution=octree_resolution,
                         num_chunks=20000,
@@ -1596,9 +2203,9 @@ def generate_3d_mesh(body: dict) -> dict:
                         output_type="trimesh",
                     )[0]
                 except Exception:
-                    pipeline = get_hunyuan_pipeline(dtype=torch.float32)
+                    pipeline = get_hunyuan_pipeline(dtype=torch.float32, variant_key=hy_variant)
                     mesh = pipeline(
-                        image=rgba_image,
+                        image=hunyuan_rgba,
                         num_inference_steps=steps,
                         octree_resolution=octree_resolution,
                         num_chunks=20000,
@@ -1612,7 +2219,13 @@ def generate_3d_mesh(body: dict) -> dict:
                 faces = np.asarray(mesh.faces, dtype=np.int32)
                 del pipeline, mesh
                 dec_vertices, dec_faces = simplify_mesh(vertices, faces, target_faces)
-                normalized = normalize_mesh_bounds(dec_vertices, target_extent=3.6)
+                dec_min = dec_vertices.min(axis=0)
+                dec_max = dec_vertices.max(axis=0)
+                dec_center = (dec_min + dec_max) * 0.5
+                dec_max_extent = float((dec_max - dec_min).max())
+                dec_scale = (3.6 / dec_max_extent) if dec_max_extent > 0 else 1.0
+                normalized = (dec_vertices - dec_center) * dec_scale
+                hp_normalized = (vertices - dec_center) * dec_scale
 
                 out_mesh = trimesh.Trimesh(vertices=normalized, faces=dec_faces, process=True)
                 out_mesh.fix_normals()
@@ -1623,7 +2236,7 @@ def generate_3d_mesh(body: dict) -> dict:
 
                 unload_models(hunyuan=True, sf3d=False, rembg=False, zimage=False)
 
-                if engine_3d == "hunyuan_sf3d":
+                if engine_3d in ("hunyuan_sf3d", "hunyuan2_sf3d"):
                     sf3d_model = get_sf3d_pipeline()
                     scene_codes, global_dict = run_sf3d_triplane_encoding(sf3d_model, rgba_image)
                     with torch.no_grad():
@@ -1639,15 +2252,23 @@ def generate_3d_mesh(body: dict) -> dict:
                         global_dict,
                         tri_verts,
                         hy_faces,
-                        bake_resolution=1024,
+                        bake_resolution=2048,
                         undo_yaw_steps=yaw_steps,
                         ref_mesh_verts=ref_verts,
                         ref_mesh_faces=ref_faces,
                         export_gltf_verts=hy_gltf_verts,
                         source_rgba=rgba_image,
+                        material_id_2d=material_id_2d,
+                        material_regions=material_regions,
+                        highpoly_gltf_verts=hp_normalized,
+                        highpoly_faces=faces,
                     )
                     del scene_codes, global_dict, ref_mesh, sf3d_model
-                    engine_label = "Hunyuan3D-2mini + SF3D AI Paint"
+                    engine_label = (
+                        "Hunyuan3D-2 Pro (2.6B) + SF3D 2K PBR"
+                        if engine_3d == "hunyuan2_sf3d"
+                        else "Hunyuan3D-2mini + SF3D AI Paint"
+                    )
                 else:
                     out_mesh, albedo_image = apply_baked_texture(out_mesh, rgba_image)
                     engine_label = "Hunyuan3D-2mini + Sci-Fi Atlas"
@@ -1666,6 +2287,8 @@ def generate_3d_mesh(body: dict) -> dict:
         "prompt": prompt or Path(source_image_url).stem,
         "source_image_url": source_image_url,
         "rgba_image_url": f"/outputs/{rgba_name}",
+        "matid_url": matid_url,
+        "material_regions": material_regions,
         "texture_url": f"/outputs/{tex_name}",
         "glb_url": f"/outputs/{glb_name}",
         "obj_url": f"/outputs/{obj_name}",
@@ -1690,6 +2313,7 @@ def generate_text_to_3d(body: dict) -> dict:
     if not prompt:
         raise ValueError("Write a prompt first.")
     auto_isolate = bool(body.get("auto_isolate_prompt", True))
+    material_regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else {}
     concept_prompt = prompt
     if auto_isolate and "white background" not in prompt.lower():
         concept_prompt = (
@@ -1708,6 +2332,7 @@ def generate_text_to_3d(body: dict) -> dict:
             "steps": int(body.get("steps_2d", 6)),
             "seed": body.get("seed"),
             "anatomy_guard": body.get("anatomy_guard", True),
+            "material_regions": material_regions,
         }
     )
 
@@ -1716,6 +2341,8 @@ def generate_text_to_3d(body: dict) -> dict:
             "mode": "txt23d",
             "prompt": prompt,
             "source_url": img_meta["url"],
+            "matid_url": img_meta.get("matid_url"),
+            "material_regions": material_regions,
             "steps": int(body.get("steps_3d", body.get("steps", 5))),
             "octree_resolution": int(body.get("octree_resolution", 256)),
             "target_faces": int(body.get("target_faces", 6000)),
@@ -1767,6 +2394,7 @@ def delete_output_item(body: dict) -> dict:
         f"{item_id}.rgba.png",
         f"{item_id}.texture.png",
         f"{item_id}.source.png",
+        f"{item_id}.matid.png",
     }
     json_path = OUT / f"{item_id}.json"
     if json_path.is_file():
@@ -1775,7 +2403,7 @@ def delete_output_item(body: dict) -> dict:
             name = str(data.get("name", "")).strip()
             if name and SAFE_NAME.match(name):
                 candidates.add(name)
-            for key in ("glb_url", "obj_url", "rgba_image_url", "texture_url", "url"):
+            for key in ("glb_url", "obj_url", "rgba_image_url", "texture_url", "matid_url", "url"):
                 val = str(data.get(key, "")).strip()
                 if val.startswith("/outputs/"):
                     fname = val[len("/outputs/") :]
@@ -1794,6 +2422,51 @@ def delete_output_item(body: dict) -> dict:
             target.unlink()
             deleted.append(fname)
     return {"success": True, "id": item_id, "deleted": deleted}
+
+
+def auto_matid_for_source(body: dict) -> dict:
+    item_id = str(body.get("id", "")).strip()
+    pil_img, _ = resolve_input_image(body, item_id or "auto")
+    matid_img = generate_material_id_map(pil_img)
+    buf = io.BytesIO()
+    matid_img.save(buf, format="PNG")
+    b64_str = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    matid_url = None
+    if item_id and ".." not in item_id and SAFE_ID.match(item_id):
+        matid_name = f"{item_id}.matid.png"
+        matid_img.save(OUT / matid_name)
+        matid_url = f"/outputs/{matid_name}"
+        json_path = OUT / f"{item_id}.json"
+        if json_path.is_file():
+            try:
+                data = json.loads(json_path.read_text())
+                data["matid_url"] = matid_url
+                json_path.write_text(json.dumps(data, indent=2))
+            except (OSError, ValueError):
+                pass
+    return {"matid_base64": b64_str, "matid_url": matid_url}
+
+
+def save_matid_for_item(body: dict) -> dict:
+    item_id = str(body.get("id", "")).strip()
+    if not item_id or ".." in item_id or not SAFE_ID.match(item_id):
+        raise ValueError("Invalid asset id.")
+    matid_b64 = str(body.get("matid_base64", "")).strip()
+    if not matid_b64:
+        raise ValueError("Missing matid_base64 payload.")
+    if "," in matid_b64:
+        matid_b64 = matid_b64.split(",", 1)[1]
+    raw_bytes = base64.b64decode(matid_b64)
+    pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+    matid_name = f"{item_id}.matid.png"
+    pil_img.save(OUT / matid_name)
+    matid_url = f"/outputs/{matid_name}"
+    json_path = OUT / f"{item_id}.json"
+    if json_path.is_file():
+        data = json.loads(json_path.read_text())
+        data["matid_url"] = matid_url
+        json_path.write_text(json.dumps(data, indent=2))
+    return {"success": True, "matid_url": matid_url}
 
 
 def clear_outputs() -> dict:
@@ -1862,6 +2535,7 @@ class Handler(BaseHTTPRequestHandler):
                     "device": resolve_device(),
                     "sd_server_active": check_sd_server(),
                     "hunyuan_loaded": _HUNYUAN_PIPE is not None,
+                    "hunyuan_variant": _HUNYUAN_VARIANT,
                     "sf3d_loaded": _SF3D_PIPE is not None,
                     "zimage_loaded": _ZIMAGE_PIPE is not None,
                     "presets": PROMPT_PRESETS,
@@ -1906,6 +2580,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, delete_output_item(body))
             if path == "/api/clear-outputs":
                 return self.json(200, clear_outputs())
+            if path == "/api/auto-matid":
+                return self.json(200, auto_matid_for_source(body))
+            if path == "/api/save-matid":
+                return self.json(200, save_matid_for_item(body))
             if path == "/api/unload-models":
                 with GPU_LOCK:
                     return self.json(200, unload_models(hunyuan=True, sf3d=True, rembg=True, zimage=True))

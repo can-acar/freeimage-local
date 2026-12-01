@@ -1,4 +1,3 @@
-s
 <!doctype html>
 <html lang="en">
 
@@ -6,6 +5,7 @@ s
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FreeImage × Hunyuan3D Local Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23080b12'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%2300e5ff'/%3E%3C/svg%3E">
   <script type="importmap">
 {
   "imports": {
@@ -125,7 +125,7 @@ s
       min-height: 0;
       display: grid;
       grid-template-columns: 380px 1fr;
-      grid-template-rows: 1fr 176px;
+      grid-template-rows: 1fr 194px;
     }
 
     .dock {
@@ -229,9 +229,10 @@ s
 
     .preset-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
       gap: 6px;
       max-height: 158px;
+      overflow-x: hidden;
       overflow-y: auto;
       margin-bottom: 8px;
       padding-right: 2px;
@@ -248,6 +249,7 @@ s
       display: flex;
       flex-direction: column;
       gap: 2px;
+      min-width: 0;
       transition: 0.12s;
     }
 
@@ -328,8 +330,12 @@ s
 
     .param-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
       gap: 10px;
+    }
+
+    .param-grid > div {
+      min-width: 0;
     }
 
     select,
@@ -451,7 +457,7 @@ s
       gap: 18px;
       padding: 68px 24px 24px;
       overflow: auto;
-      background: rgba(8, 11, 18, 0.92);
+      background: var(--bg);
       z-index: 5;
     }
 
@@ -482,6 +488,74 @@ s
       object-fit: contain;
       background: repeating-conic-gradient(#161e2e 0% 25%, #0e1420 0% 50%) 50% / 16px 16px;
       display: block;
+    }
+
+    .matid-stage {
+      position: relative;
+      width: 100%;
+      height: 290px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: repeating-conic-gradient(#161e2e 0% 25%, #0e1420 0% 50%) 50% / 16px 16px;
+    }
+
+    .matid-stage img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: transparent;
+      display: block;
+      pointer-events: none;
+    }
+
+    #matid-canvas {
+      position: absolute;
+      left: 0;
+      top: 0;
+      opacity: 0.52;
+      cursor: crosshair;
+      touch-action: none;
+      image-rendering: pixelated;
+    }
+
+    .matid-toolbar {
+      width: 100%;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px;
+    }
+
+    .mat-swatch {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 3px 6px;
+      border-radius: 5px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .mat-swatch.active {
+      border-color: var(--cyan);
+      color: var(--cyan);
+      background: rgba(0, 229, 255, 0.12);
+    }
+
+    .mat-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
     }
 
     .pip-preview {
@@ -541,24 +615,25 @@ s
     }
 
     .telemetry-bar {
-      height: 52px;
-      padding: 0 16px;
+      min-height: 52px;
+      padding: 6px 14px;
       background: rgba(16, 22, 36, 0.94);
       border-top: 1px solid var(--border);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       flex-shrink: 0;
     }
 
     .telemetry-stats {
       display: flex;
-      gap: 14px;
+      gap: 10px;
       font-family: var(--mono);
       font-size: 11px;
       color: var(--muted);
       flex-wrap: wrap;
+      min-width: 0;
     }
 
     .telemetry-stats b {
@@ -568,7 +643,8 @@ s
     .export-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
+      flex-shrink: 0;
     }
 
     .btn-sm {
@@ -578,9 +654,11 @@ s
       text-decoration: none;
       font-size: 11px;
       font-weight: 600;
-      padding: 6px 10px;
+      padding: 5px 9px;
       border-radius: 7px;
       cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .btn-sm:hover {
@@ -674,7 +752,7 @@ s
 
     .hist-thumb {
       width: 100%;
-      height: 70px;
+      height: 66px;
       flex-shrink: 0;
       border-radius: 6px;
       background: var(--bg);
@@ -782,7 +860,7 @@ s
 
       .workspace {
         grid-template-columns: 1fr;
-        grid-template-rows: auto 520px 180px;
+        grid-template-rows: auto 520px 194px;
       }
 
       .dock {
@@ -834,6 +912,52 @@ s
         </label>
       </div>
 
+      <div id="material-regions-card" class="card">
+        <div class="section-label">
+          <span>Region Materials (PBR)</span>
+          <span style="font-family:var(--mono);font-size:10px;color:var(--teal);">0 MB VRAM</span>
+        </div>
+        <div class="param-grid">
+          <div>
+            <div class="section-label">Hull Armor</div>
+            <select id="mat-hull">
+              <option value="auto" selected>Auto</option>
+              <option value="brushed_titanium">Brushed Titanium</option>
+              <option value="matte_ceramic">Matte Ceramic</option>
+              <option value="dark_carbon">Dark Carbon Weave</option>
+              <option value="weathered_steel">Weathered Steel</option>
+            </select>
+          </div>
+          <div>
+            <div class="section-label">Cockpit / Glass</div>
+            <select id="mat-cockpit">
+              <option value="auto" selected>Auto</option>
+              <option value="dark_glass">Dark Reflective Glass</option>
+              <option value="cyan_visor">Cyan Armored Visor</option>
+              <option value="gold_foil">Gold Thermal Foil</option>
+            </select>
+          </div>
+          <div>
+            <div class="section-label">Thrusters / Glow</div>
+            <select id="mat-thruster">
+              <option value="auto" selected>Auto</option>
+              <option value="cyan_plasma">Cyan Plasma</option>
+              <option value="orange_flame">Orange Exhaust</option>
+              <option value="violet_ion">Violet Ion</option>
+            </select>
+          </div>
+          <div>
+            <div class="section-label">Trim &amp; Accents</div>
+            <select id="mat-accent">
+              <option value="auto" selected>Auto</option>
+              <option value="amber">Amber Tactical</option>
+              <option value="crimson">Crimson Markings</option>
+              <option value="copper">Copper Conduit</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
       <div id="image-section" class="card">
         <div class="section-label">
           <span>Source Image</span>
@@ -858,7 +982,8 @@ s
         </div>
         <div style="margin-bottom:10px;">
           <select id="engine-3d">
-            <option value="hunyuan_sf3d" selected>Hunyuan3D-2mini + SF3D AI Paint (Hybrid)</option>
+            <option value="hunyuan_sf3d" selected>Hunyuan3D-2mini + SF3D Hybrid</option>
+            <option value="hunyuan2_sf3d">Hunyuan3D-2 Pro (2.6B) + SF3D 2K</option>
             <option value="sf3d">SF3D Fast 3D + PBR (3.75 GB · ~5s)</option>
             <option value="hunyuan_pbr">Hunyuan3D-2mini + Sci-Fi Armor Atlas</option>
           </select>
@@ -878,6 +1003,7 @@ s
               <option value="192">192 (Fast)</option>
               <option value="256">256 (Standard)</option>
               <option value="320" selected>320 (Fine)</option>
+              <option value="384">384 (Ultra)</option>
             </select>
           </div>
           <div>
@@ -885,7 +1011,7 @@ s
             <select id="target-faces">
               <option value="1500">1,500 (Low-Poly)</option>
               <option value="6000">6,000 (Game Ready)</option>
-              <option value="15000" selected>15,000 (High Poly)</option>
+              <option value="15000" selected>15,000 (High)</option>
               <option value="30000">30,000 (Ultra)</option>
             </select>
           </div>
@@ -968,8 +1094,25 @@ s
         <div id="viewport-3d"></div>
         <div id="viewport-2d">
           <div class="inspect-card" id="card-source" hidden>
-            <span class="section-label" style="margin:0;">Source / Generated 2D</span>
-            <img id="inspect-source-img" alt="">
+            <span class="section-label" style="margin:0;width:100%;">
+              <span>Source / Generated 2D &amp; Material Mask</span>
+            </span>
+            <div class="matid-stage" id="matid-stage">
+              <img id="inspect-source-img" alt="">
+              <canvas id="matid-canvas"></canvas>
+            </div>
+            <div class="matid-toolbar" id="matid-toolbar">
+              <button type="button" class="mat-swatch active" id="btn-toggle-matid">Mask: On</button>
+              <button type="button" class="mat-swatch active" data-mat-brush="hull"><span class="mat-dot" style="background:#94a3b8;"></span>Hull</button>
+              <button type="button" class="mat-swatch" data-mat-brush="glass"><span class="mat-dot" style="background:#38bdf8;"></span>Glass</button>
+              <button type="button" class="mat-swatch" data-mat-brush="mech"><span class="mat-dot" style="background:#475569;"></span>Mech</button>
+              <button type="button" class="mat-swatch" data-mat-brush="accent"><span class="mat-dot" style="background:#f59e0b;"></span>Accent</button>
+              <button type="button" class="mat-swatch" data-mat-brush="emissive"><span class="mat-dot" style="background:#00f5d4;"></span>Glow</button>
+              <button type="button" class="mat-swatch" data-mat-brush="erase">Erase</button>
+              <input type="range" id="matid-brush-size" min="4" max="40" value="16" style="width:54px;" title="Brush size">
+              <button type="button" class="mat-swatch" id="btn-auto-matid">Auto</button>
+              <button type="button" class="mat-swatch" id="btn-save-matid">Save</button>
+            </div>
             <button type="button" class="btn-sm btn-deploy" id="btn-convert-2d-to-3d" hidden>Convert This 2D Render to
               3D (.GLB)</button>
           </div>
@@ -1053,6 +1196,19 @@ s
       historyItems: [],
       presets: [],
       samples: [],
+      matidVisible: true,
+      matidBrush: 'hull',
+      matidHasContent: false,
+      matidDirty: false,
+      matidPainting: false,
+    };
+
+    const MATID_COLORS = {
+      hull: 'rgb(148, 163, 184)',
+      glass: 'rgb(56, 189, 248)',
+      mech: 'rgb(71, 85, 105)',
+      accent: 'rgb(245, 158, 11)',
+      emissive: 'rgb(0, 245, 212)',
     };
 
     const container = $('#viewport-3d');
@@ -1202,11 +1358,14 @@ s
       if (state.matMode === 'textured') {
         const baked = mesh?.userData?.bakedMap || getArmorTexture();
         const bakedNrm = mesh?.userData?.bakedNormalMap || null;
+        const bakedMetalMap = mesh?.userData?.bakedMetalnessMap || null;
+        const bakedRoughMap = mesh?.userData?.bakedRoughnessMap || null;
+        const bakedEmissiveMap = mesh?.userData?.bakedEmissiveMap || null;
         const matOpts = {
           map: baked,
           color: 0xffffff,
-          metalness: Math.min(0.62, mesh?.userData?.bakedMetalness ?? 0.38),
-          roughness: Math.max(0.38, mesh?.userData?.bakedRoughness ?? 0.48),
+          metalness: bakedMetalMap ? 1.0 : Math.min(0.62, mesh?.userData?.bakedMetalness ?? 0.38),
+          roughness: bakedRoughMap ? 1.0 : Math.max(0.38, mesh?.userData?.bakedRoughness ?? 0.48),
           envMapIntensity: 0.75,
           wireframe: state.wireframe,
           side: THREE.DoubleSide,
@@ -1216,6 +1375,17 @@ s
         } else {
           matOpts.bumpMap = getPanelBumpTexture();
           matOpts.bumpScale = 0.012;
+        }
+        if (bakedMetalMap) {
+          matOpts.metalnessMap = bakedMetalMap;
+        }
+        if (bakedRoughMap) {
+          matOpts.roughnessMap = bakedRoughMap;
+        }
+        if (bakedEmissiveMap) {
+          matOpts.emissiveMap = bakedEmissiveMap;
+          matOpts.emissive = 0xffffff;
+          matOpts.emissiveIntensity = 1.25;
         }
         return new THREE.MeshStandardMaterial(matOpts);
       }
@@ -1409,6 +1579,19 @@ s
               if (embeddedNrm) {
                 child.userData.bakedNormalMap = embeddedNrm;
               }
+              const embeddedMetalMap = child.material?.metalnessMap || null;
+              if (embeddedMetalMap) {
+                child.userData.bakedMetalnessMap = embeddedMetalMap;
+              }
+              const embeddedRoughMap = child.material?.roughnessMap || null;
+              if (embeddedRoughMap) {
+                child.userData.bakedRoughnessMap = embeddedRoughMap;
+              }
+              const embeddedEmissiveMap = child.material?.emissiveMap || null;
+              if (embeddedEmissiveMap) {
+                embeddedEmissiveMap.colorSpace = THREE.SRGBColorSpace;
+                child.userData.bakedEmissiveMap = embeddedEmissiveMap;
+              }
               if (typeof child.material?.metalness === 'number') {
                 child.userData.bakedMetalness = child.material.metalness;
               }
@@ -1523,17 +1706,108 @@ s
       $('#generate-btn').textContent = btnText;
     }
 
+    function getMaterialRegions() {
+      return {
+        hull: $('#mat-hull').value,
+        cockpit: $('#mat-cockpit').value,
+        thruster: $('#mat-thruster').value,
+        accent: $('#mat-accent').value,
+      };
+    }
+
+    const matidCanvas = $('#matid-canvas');
+    const matidCtx = matidCanvas.getContext('2d');
+    const inspectSourceImg = $('#inspect-source-img');
+
+    function syncMatidCanvasBox() {
+      const stage = $('#matid-stage');
+      const sw = stage.clientWidth;
+      const sh = stage.clientHeight;
+      if (!sw || !sh) return;
+      const nw = inspectSourceImg.naturalWidth || 512;
+      const nh = inspectSourceImg.naturalHeight || 512;
+      const scale = Math.min(sw / nw, sh / nh);
+      const dw = Math.max(1, Math.round(nw * scale));
+      const dh = Math.max(1, Math.round(nh * scale));
+      const dx = Math.round((sw - dw) * 0.5);
+      const dy = Math.round((sh - dh) * 0.5);
+      matidCanvas.style.left = `${dx}px`;
+      matidCanvas.style.top = `${dy}px`;
+      matidCanvas.style.width = `${dw}px`;
+      matidCanvas.style.height = `${dh}px`;
+      matidCanvas.hidden = !state.matidVisible;
+    }
+
+    function clearMatidCanvas() {
+      const nw = inspectSourceImg.naturalWidth || 512;
+      const nh = inspectSourceImg.naturalHeight || 512;
+      matidCanvas.width = nw;
+      matidCanvas.height = nh;
+      matidCtx.clearRect(0, 0, nw, nh);
+      state.matidHasContent = false;
+      state.matidDirty = false;
+      syncMatidCanvasBox();
+    }
+
+    function drawMatidFromSrc(src) {
+      if (!src) {
+        clearMatidCanvas();
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        const w = img.naturalWidth || 512;
+        const h = img.naturalHeight || 512;
+        matidCanvas.width = w;
+        matidCanvas.height = h;
+        matidCtx.clearRect(0, 0, w, h);
+        matidCtx.imageSmoothingEnabled = false;
+        matidCtx.drawImage(img, 0, 0, w, h);
+        state.matidHasContent = true;
+        state.matidDirty = false;
+        syncMatidCanvasBox();
+      };
+      img.src = src + (src.startsWith('data:') ? '' : `?t=${Date.now()}`);
+    }
+
+    function paintMatidAt(e) {
+      const rect = matidCanvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const x = ((e.clientX - rect.left) / rect.width) * matidCanvas.width;
+      const y = ((e.clientY - rect.top) / rect.height) * matidCanvas.height;
+      const radius = (Number($('#matid-brush-size').value) || 16) * (matidCanvas.width / 512);
+      matidCtx.save();
+      if (state.matidBrush === 'erase') {
+        matidCtx.globalCompositeOperation = 'destination-out';
+        matidCtx.fillStyle = 'rgba(0,0,0,1)';
+      } else {
+        matidCtx.globalCompositeOperation = 'source-over';
+        matidCtx.fillStyle = MATID_COLORS[state.matidBrush] || MATID_COLORS.hull;
+      }
+      matidCtx.beginPath();
+      matidCtx.arc(x, y, Math.max(1, radius), 0, Math.PI * 2);
+      matidCtx.fill();
+      matidCtx.restore();
+      state.matidHasContent = true;
+      state.matidDirty = true;
+    }
+
+    inspectSourceImg.addEventListener('load', syncMatidCanvasBox);
+    window.addEventListener('resize', syncMatidCanvasBox);
+
     function setViewMode(view) {
       state.viewMode = view;
       document.querySelectorAll('[data-view]').forEach((b) => {
         b.classList.toggle('active', b.dataset.view === view);
       });
       $('#viewport-2d').classList.toggle('visible', view === '2d');
+      if (view === '2d') requestAnimationFrame(syncMatidCanvasBox);
     }
 
     function clearActiveSelection() {
       state.activeItem = null;
       clearModel();
+      clearMatidCanvas();
       $('#card-source').hidden = true;
       $('#card-rgba').hidden = true;
       $('#card-texture').hidden = true;
@@ -1572,12 +1846,14 @@ s
         $('#pip-source').src = srcImg;
         $('#pip-preview').hidden = !has3d;
         $('#btn-convert-2d-to-3d').hidden = has3d;
+        drawMatidFromSrc(item.matid_url || null);
       } else {
         $('#card-source').hidden = true;
         $('#pip-preview').hidden = true;
         $('#btn-convert-2d-to-3d').hidden = true;
         $('#inspect-source-img').removeAttribute('src');
         $('#pip-source').removeAttribute('src');
+        clearMatidCanvas();
       }
 
       if (rgbaImg) {
@@ -1744,6 +2020,8 @@ s
             '/api/image-to-3d',
             {
               source_url: item.source_image_url,
+              matid_url: item.matid_url || undefined,
+              material_regions: getMaterialRegions(),
               prompt: item.prompt || '',
               steps: Number($('#steps-3d').value),
               octree_resolution: Number($('#octree-res').value),
@@ -1760,6 +2038,7 @@ s
             {
               prompt: item.prompt || $('#prompt-input').value.trim(),
               auto_isolate_prompt: $('#auto-isolate').checked,
+              material_regions: getMaterialRegions(),
               steps_3d: Number($('#steps-3d').value),
               octree_resolution: Number($('#octree-res').value),
               target_faces: Number($('#target-faces').value),
@@ -1780,6 +2059,7 @@ s
             steps: Number($('#steps-2d').value),
             seed: '',
             anatomy_guard: $('#anatomy-guard').checked,
+            material_regions: getMaterialRegions(),
           },
           'Re-rendering 2D image'
         );
@@ -2002,6 +2282,7 @@ s
           engine_3d: engine3d,
           seed: $('#seed-3d').value.trim(),
           remove_bg: $('#remove-bg').checked,
+          material_regions: getMaterialRegions(),
         };
         if (state.uploadedBase64) {
           payload.image_base64 = state.uploadedBase64;
@@ -2013,9 +2294,11 @@ s
         const label =
           engine3d === 'sf3d'
             ? 'Running rembg + SF3D 3.75G'
-            : engine3d === 'hunyuan_sf3d'
-              ? 'Running Hunyuan3D-2mini + SF3D AI Paint'
-              : 'Running Hunyuan3D-2mini + Sci-Fi Atlas';
+            : engine3d === 'hunyuan2_sf3d'
+              ? 'Running Hunyuan3D-2 Pro (2.6B) + SF3D 2K PBR'
+              : engine3d === 'hunyuan_sf3d'
+                ? 'Running Hunyuan3D-2mini + SF3D AI Paint'
+                : 'Running Hunyuan3D-2mini + Sci-Fi Atlas';
         runGeneration('/api/image-to-3d', payload, label);
       } else if (state.mode === 'txt23d') {
         runGeneration(
@@ -2023,6 +2306,7 @@ s
           {
             prompt: $('#prompt-input').value.trim(),
             auto_isolate_prompt: $('#auto-isolate').checked,
+            material_regions: getMaterialRegions(),
             steps_3d: Number($('#steps-3d').value),
             octree_resolution: Number($('#octree-res').value),
             target_faces: Number($('#target-faces').value),
@@ -2042,9 +2326,88 @@ s
             steps: Number($('#steps-2d').value),
             seed: $('#seed-2d').value.trim(),
             anatomy_guard: $('#anatomy-guard').checked,
+            material_regions: getMaterialRegions(),
           },
           'Running Z-Image Turbo INT8'
         );
+      }
+    });
+
+    matidCanvas.addEventListener('pointerdown', (e) => {
+      if (!state.matidVisible) return;
+      state.matidPainting = true;
+      matidCanvas.setPointerCapture(e.pointerId);
+      paintMatidAt(e);
+    });
+    matidCanvas.addEventListener('pointermove', (e) => {
+      if (state.matidPainting) paintMatidAt(e);
+    });
+    matidCanvas.addEventListener('pointerup', () => {
+      state.matidPainting = false;
+    });
+    matidCanvas.addEventListener('pointercancel', () => {
+      state.matidPainting = false;
+    });
+
+    $('#btn-toggle-matid').addEventListener('click', () => {
+      state.matidVisible = !state.matidVisible;
+      $('#btn-toggle-matid').classList.toggle('active', state.matidVisible);
+      $('#btn-toggle-matid').textContent = state.matidVisible ? 'Mask: On' : 'Mask: Off';
+      matidCanvas.hidden = !state.matidVisible;
+    });
+
+    document.querySelectorAll('[data-mat-brush]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.matidBrush = b.dataset.matBrush;
+        document.querySelectorAll('[data-mat-brush]').forEach((x) => x.classList.toggle('active', x === b));
+      });
+    });
+
+    $('#btn-auto-matid').addEventListener('click', async () => {
+      if (!state.activeItem) return;
+      const src = state.activeItem.source_image_url || state.activeItem.url || state.activeItem.image_url;
+      if (!src) return;
+      const btn = $('#btn-auto-matid');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/auto-matid', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ source_url: src, id: state.activeItem.id }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Auto mask failed');
+        if (data.matid_url) state.activeItem.matid_url = data.matid_url;
+        drawMatidFromSrc(data.matid_base64);
+      } catch (err) {
+        showError(err.message || String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('#btn-save-matid').addEventListener('click', async () => {
+      if (!state.activeItem?.id || !state.matidHasContent) return;
+      const btn = $('#btn-save-matid');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/save-matid', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: state.activeItem.id, matid_base64: matidCanvas.toDataURL('image/png') }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Save mask failed');
+        state.activeItem.matid_url = data.matid_url;
+        state.matidDirty = false;
+        btn.textContent = 'Saved';
+        setTimeout(() => {
+          btn.textContent = 'Save';
+        }, 1400);
+      } catch (err) {
+        showError(err.message || String(err));
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -2052,20 +2415,21 @@ s
       if (!state.activeItem) return;
       const src = state.activeItem.url || state.activeItem.source_image_url;
       if (!src) return;
-      runGeneration(
-        '/api/image-to-3d',
-        {
-          source_url: src,
-          prompt: state.activeItem.prompt || '',
-          steps: Number($('#steps-3d').value),
-          octree_resolution: Number($('#octree-res').value),
-          target_faces: Number($('#target-faces').value),
-          engine_3d: $('#engine-3d').value,
-          seed: $('#seed-3d').value.trim(),
-          remove_bg: $('#remove-bg').checked,
-        },
-        'Converting 2D image to 3D with selected engine'
-      );
+      const payload = {
+        source_url: src,
+        prompt: state.activeItem.prompt || '',
+        material_regions: getMaterialRegions(),
+        steps: Number($('#steps-3d').value),
+        octree_resolution: Number($('#octree-res').value),
+        target_faces: Number($('#target-faces').value),
+        engine_3d: $('#engine-3d').value,
+        seed: $('#seed-3d').value.trim(),
+        remove_bg: $('#remove-bg').checked,
+      };
+      if (state.matidHasContent) {
+        payload.matid_base64 = matidCanvas.toDataURL('image/png');
+      }
+      runGeneration('/api/image-to-3d', payload, 'Converting 2D image to 3D with selected engine');
     });
 
     $('#btn-rerender').addEventListener('click', () => {
