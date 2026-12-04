@@ -184,7 +184,7 @@
     const controls = new OrbitControls(cam, r.domElement);
     controls.enableDamping = true; controls.autoRotate = true; controls.autoRotateSpeed = 1.2;
     controls.minDistance = 3; controls.maxDistance = 14;
-    new GLTFLoader().load('assets/cruiser.glb', (gl) => {
+    const show = (gl) => {
       const o = gl.scene;
       o.position.sub(new THREE.Box3().setFromObject(o).getCenter(new THREE.Vector3()));
       s.add(o);
@@ -194,7 +194,10 @@
         cam.aspect = box.clientWidth / box.clientHeight; cam.updateProjectionMatrix();
       });
       (function loop() { controls.update(); r.render(s, cam); requestAnimationFrame(loop); })();
-    }, undefined, () => { ev.target.textContent = 'Model yüklenemedi'; });
+    };
+    const loader = new GLTFLoader();
+    const failed = () => { ev.target.textContent = 'Model yüklenemedi'; };
+    loader.load('assets/cruiser.webp.glb', show, undefined, () => loader.load('assets/cruiser.glb', show, undefined, failed));
   });
 </script>
 </body>
