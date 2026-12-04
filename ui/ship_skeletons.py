@@ -12,6 +12,7 @@ HULL_TONES = (
 MID_GREY = (0.55, 0.56, 0.58)
 DARK = (0.35, 0.37, 0.4)
 GLASS = (0.12, 0.16, 0.22)
+DOME = (0.5, 0.68, 0.85)
 ENGINE = (0.28, 0.28, 0.3)
 CARGO = (0.72, 0.7, 0.66)
 
@@ -108,17 +109,18 @@ def large_cargo():
 
 
 def colony_ship():
-    ring = trimesh.creation.annulus(r_min=1.15, r_max=1.4, height=0.3, sections=64)
+    ring = trimesh.creation.torus(major_radius=1.25, minor_radius=0.28, major_sections=64, minor_sections=20)
     parts = [
-        (cyl(0.22, 3.8, [0, 0, 0]), HULL),
-        (trimesh.creation.icosphere(subdivisions=3, radius=0.48).apply_translation([0, 0, 2.05]), GLASS),
+        (cyl(0.3, 3.8, [0, 0, 0]), HULL),
+        (trimesh.creation.icosphere(subdivisions=3, radius=0.48).apply_translation([0, 0, 2.05]), DOME),
         (ring.apply_translation([0, 0, 0.2]), HULL),
+        (cyl(0.7, 0.22, [0, 0, 0.2], 48), MID_GREY),
         (cyl(0.6, 0.9, [0, 0, -2.1], 32), HULL),
         (cyl(0.4, 0.2, [0, 0, -2.6], 32), ENGINE),
     ]
     for angle in np.radians([45, 135, 225, 315]):
         direction = [np.cos(angle), np.sin(angle), 0]
-        parts.append((cyl(0.05, 1.0, [0.72 * np.cos(angle), 0.72 * np.sin(angle), 0.2], 10, direction), DARK))
+        parts.append((cyl(0.08, 0.5, [0.95 * np.cos(angle), 0.95 * np.sin(angle), 0.2], 12, direction), DARK))
     return parts
 
 

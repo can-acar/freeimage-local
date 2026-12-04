@@ -23,7 +23,7 @@ import torch.nn.functional as F
 import trimesh
 import xatlas
 from PIL import Image, ImageOps
-from scipy.ndimage import binary_dilation, binary_erosion, binary_fill_holes, distance_transform_edt, gaussian_filter, map_coordinates, maximum_filter, sobel
+from scipy.ndimage import binary_closing, binary_dilation, binary_erosion, binary_opening, binary_fill_holes, distance_transform_edt, gaussian_filter, label, map_coordinates, maximum_filter, sobel
 from scipy.spatial import cKDTree
 
 from ship_skeletons import SKELETONS, hull_tone_for, render_skeleton
@@ -31,6 +31,9 @@ from ship_skeletons import SKELETONS, hull_tone_for, render_skeleton
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SF3D_ROOT = ROOT / "vendor" / "stable-fast-3d"
+ESRGAN_WEIGHTS = Path(os.environ.get("FI_ESRGAN", ROOT / "vendor" / "hunyuan3d-2.1-mac" / "Hunyuan3D-2.1" / "hy3dpaint" / "ckpt" / "RealESRGAN_x4plus.pth"))
+PHOTO_UPSCALE = 2
+PHOTO_UPSCALE_MAX_SIDE = 1024
 if str(SF3D_ROOT) not in sys.path:
     sys.path.append(str(SF3D_ROOT))
 SD_URL = os.environ.get("FI_SD_URL", "http://127.0.0.1:7860")
@@ -135,6 +138,7 @@ _ZIMAGE_PIPE = None
 _HUNYUAN_PIPE = None
 _HUNYUAN_VARIANT = None
 _SF3D_PIPE = None
+_ESRGAN = None
 _REMBG = None
 
 
@@ -464,6 +468,42 @@ def project_points_camera(
     return x_p.astype(np.float32), y_p.astype(np.float32), z2.astype(np.float32), cam_dir
 
 
+def upscaled_coord(coord, k: float):
+    return coord * k + (k - 1) / 2
+
+
+def upscale_photo_rgb(rgb: np.ndarray) -> np.ndarray:
+    global _ESRGAN
+    h, w = rgb.shape[:2]
+    if max(h, w) > PHOTO_UPSCALE_MAX_SIDE or not ESRGAN_WEIGHTS.is_file():
+        return rgb
+    tile, pad = 256, 16
+    try:
+        if _ESRGAN is None:
+            import spandrel
+
+            _ESRGAN = spandrel.ModelLoader().load_from_file(str(ESRGAN_WEIGHTS)).eval().to(resolve_device())
+        src = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)))[None]
+        up4 = np.zeros((h * 4, w * 4, 3), dtype=np.float32)
+        for ty in range(0, h, tile):
+            for tx in range(0, w, tile):
+                ya, xa = max(0, ty - pad), max(0, tx - pad)
+                yb, xb = min(h, ty + tile + pad), min(w, tx + tile + pad)
+                with torch.no_grad():
+                    out = _ESRGAN(src[:, :, ya:yb, xa:xb].to(_ESRGAN.device, dtype=torch.float32))
+                out = out[0].clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy()
+                th, tw = min(tile, h - ty), min(tile, w - tx)
+                oy, ox = (ty - ya) * 4, (tx - xa) * 4
+                up4[ty * 4 : (ty + th) * 4, tx * 4 : (tx + tw) * 4] = out[oy : oy + th * 4, ox : ox + tw * 4]
+    except Exception as exc:
+        print(f"ESRGAN upscale skipped: {exc}")
+        return rgb
+    finally:
+        release_gpu_memory()
+    up = Image.fromarray((up4 * 255.0).round().astype(np.uint8)).resize((w * PHOTO_UPSCALE, h * PHOTO_UPSCALE), Image.Resampling.LANCZOS)
+    return np.asarray(up, dtype=np.float32) / 255.0
+
+
 def prepare_projection_source(source_rgba: Image.Image) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]]:
     arr = np.asarray(source_rgba.convert("RGBA"), dtype=np.float32) / 255.0
     alpha = arr[:, :, 3]
@@ -788,7 +828,7 @@ def project_photo_onto_uv_pixels(
     sample_sf3d_rgb: np.ndarray | None = None,
     material_id_2d: np.ndarray | None = None,
     ship_plating: bool = False,
-) -> tuple[np.ndarray, float, float, bool, np.ndarray | None, np.ndarray | None]:
+) -> tuple[np.ndarray, float, float, bool, np.ndarray | None, np.ndarray | None, float]:
     clean_rgb, crop_alpha, dist_in, (y0, y1, x0, x1) = prepare_projection_source(source_rgba)
     clean_rgb = delight_projection_rgb(clean_rgb, crop_alpha)
     cam = fit_camera_to_rgba(
@@ -800,7 +840,9 @@ def project_photo_onto_uv_pixels(
         sample_nrms=sample_nrms,
     )
     if cam["iou"] < 0.72:
-        return calibrate_albedo_to_source(sf3d_albedo, source_rgba), cam["iou"], 0.0, False, None, None
+        return calibrate_albedo_to_source(sf3d_albedo, source_rgba), cam["iou"], 0.0, False, None, None, 1.0
+    photo_src = upscale_photo_rgb(clean_rgb)
+    k = photo_src.shape[0] / clean_rgb.shape[0]
 
     crop_matid = None
     if material_id_2d is not None:
@@ -852,7 +894,7 @@ def project_photo_onto_uv_pixels(
 
         edge_dist = map_coordinates(dist_in, [v_c, u_c], order=1, mode="constant", cval=0.0)
         photo_rgb = np.stack(
-            [map_coordinates(clean_rgb[:, :, ch], [v_c, u_c], order=1, mode="nearest") for ch in range(3)],
+            [map_coordinates(photo_src[:, :, ch], [upscaled_coord(v_c, k), upscaled_coord(u_c, k)], order=1, mode="nearest") for ch in range(3)],
             axis=1,
         ).astype(np.float32)
 
@@ -910,7 +952,7 @@ def project_photo_onto_uv_pixels(
 
     blended = np.clip(photo_rgb * w_final[:, None] + hidden_fill * (1.0 - w_final[:, None]), 0.0, 1.0).astype(np.float32)
     relief = None if plating_grad is None else (plating_grad * (1.0 - w_final[:, None])).astype(np.float32)
-    return blended, float(cam["iou"]), float((w_final > 0.3).mean()), sym is not None, uv_matid, relief
+    return blended, float(cam["iou"]), float((w_final > 0.3).mean()), sym is not None, uv_matid, relief, k
 
 
 def compute_vertex_cavity_ao(mesh: trimesh.Trimesh) -> np.ndarray:
@@ -1094,7 +1136,7 @@ def synthesize_pbr_detail_maps(
             metal = np.where(m_hull, metal * 0.30 + 0.72 * 0.70, metal)
             rough = np.where(m_hull, rough * 0.35 + 0.48 * 0.65, rough)
 
-        m_glass = matid_uv == 2
+        m_glass = matid_uv == GLASS_MATID
         if str(regions.get("cockpit", "auto")).strip() == "gold_foil":
             metal = np.where(m_glass, metal * 0.20 + 0.80 * 0.80, metal)
             rough = np.where(m_glass, rough * 0.20 + 0.20 * 0.80, rough)
@@ -1348,9 +1390,9 @@ def bake_sf3d_triplane_onto_mesh(
             roughness_val = float(decoded["roughness"].squeeze().cpu().item())
 
         uv_matid_fg = None
-        photo_iou = photo_coverage = None
+        photo_iou = photo_coverage = photo_upscale = None
         if source_rgba is not None and len(albedo_fg_np) > 0:
-            albedo_fg_np, photo_iou, photo_coverage, _, uv_matid_fg, plating_relief = project_photo_onto_uv_pixels(
+            albedo_fg_np, photo_iou, photo_coverage, _, uv_matid_fg, plating_relief, photo_upscale = project_photo_onto_uv_pixels(
                 welded_gltf_mesh,
                 gb_world_pos,
                 gb_world_nrm,
@@ -1443,7 +1485,8 @@ def bake_sf3d_triplane_onto_mesh(
                 matid_uv_np = raw_matid_map
 
         albedo_padded_np = convert_data(uv_padding(mat_out["albedo"])).astype(np.float32)
-        albedo_img = Image.fromarray(float32_to_uint8_np(albedo_padded_np)).convert("RGB")
+        glass_soft = glass_texel_mask(matid_uv_np)
+        albedo_img = Image.fromarray(float32_to_uint8_np(darken_behind_glass(albedo_padded_np, glass_soft))).convert("RGB")
         metallic = metallic_val
         roughness = roughness_val
 
@@ -1573,6 +1616,7 @@ def bake_sf3d_triplane_onto_mesh(
         "uv_used": round(uv_used, 3),
         "photo_iou": None if photo_iou is None else round(photo_iou, 3),
         "photo_coverage": None if photo_coverage is None else round(photo_coverage, 3),
+        "photo_upscale": photo_upscale,
     }
     if matid_uv_np is not None and (matid_uv_np == SPIN_MATID).any():
         spin_texels = Image.fromarray((matid_uv_np == SPIN_MATID).astype(np.uint8) * 255, mode="L")
@@ -1580,6 +1624,8 @@ def bake_sf3d_triplane_onto_mesh(
         seed = trimesh.visual.color.uv_to_color(face_uv, spin_texels)[:, 0] > 127
         out_mesh.metadata["spin_part"] = spin_part(verts_gltf, faces_unwelded, seed)
         out_mesh.metadata["spin_status"] = "rejected" if out_mesh.metadata["spin_part"] is None else "split"
+    if glass_soft is not None:
+        out_mesh.metadata["glass_part"] = glass_part(uvs_np, faces_unwelded, glass_soft)
     return out_mesh, albedo_img
 
 
@@ -2025,6 +2071,11 @@ MATID_PALETTE = np.array(
     dtype=np.uint8,
 )
 SPIN_MATID = 6
+GLASS_MATID = 2
+GLASS_INTERIOR_TINT = np.array([0.02, 0.05, 0.10], dtype=np.float32)
+GLASS_SHELL_TINT = (0.75, 0.88, 1.0)
+GLASS_SHELL_ALPHA = 0.35
+GLASS_SHELL_OFFSET = 0.006
 SKELETON_STRENGTH = 0.7
 
 REGION_PROMPT_PHRASES = {
@@ -2067,6 +2118,19 @@ def apply_region_material_prompt(prompt: str, regions: dict | None) -> str:
     return f"{prompt}, {', '.join(parts)}"[:2000]
 
 
+def tinted_glass_blobs(tinted: np.ndarray, fg: np.ndarray, sat: np.ndarray) -> np.ndarray:
+    # shortcut: blue blobs over 15% of the ship are taken as painted hull, so a huge tinted canopy stays hull
+    # glass reads as a muted tint; vivid blue blobs are engine glows or paint and stay emissive or accent
+    labels, count = label(binary_closing(tinted, iterations=2))
+    if count == 0:
+        return np.zeros_like(tinted)
+    sizes = np.bincount(labels.ravel())[1:]
+    area = float(fg.sum())
+    sized = np.flatnonzero((sizes >= 0.01 * area) & (sizes <= 0.15 * area)) + 1
+    kept = [i for i in sized if np.median(sat[(labels == i) & tinted]) < 0.5]
+    return binary_fill_holes(np.isin(labels, kept)) & fg
+
+
 def generate_material_id_map(pil_image: Image.Image) -> Image.Image:
     arr = np.asarray(pil_image.convert("RGBA"), dtype=np.float32) / 255.0
     alpha = arr[:, :, 3]
@@ -2088,9 +2152,10 @@ def generate_material_id_map(pil_image: Image.Image) -> Image.Image:
     lum = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.float32)
     edge = np.hypot(sobel(lum, axis=1), sobel(lum, axis=0)).astype(np.float32)
 
-    is_emissive = fg & (sat > 0.45) & (val > 0.58)
-    is_accent = fg & ~is_emissive & (sat > 0.30) & (val >= 0.25)
-    is_glass = fg & ~is_emissive & ~is_accent & (val < 0.27) & (sat < 0.38) & (edge < 0.35)
+    tinted = tinted_glass_blobs(fg & (rgb[:, :, 2] > rgb[:, :, 0] + 0.15) & (sat > 0.22) & (val > 0.3), fg, sat)
+    is_emissive = fg & ~tinted & (sat > 0.45) & (val > 0.58)
+    is_accent = fg & ~tinted & ~is_emissive & (sat > 0.30) & (val >= 0.25)
+    is_glass = fg & ~is_emissive & ~is_accent & (tinted | ((val < 0.27) & (sat < 0.38) & (edge < 0.35)))
     is_mech = fg & ~is_emissive & ~is_accent & ~is_glass & ((val < 0.42) | (edge > 0.48))
     is_hull = fg & ~is_emissive & ~is_accent & ~is_glass & ~is_mech
 
@@ -2648,14 +2713,68 @@ def face_subset(mesh: trimesh.Trimesh, keep: np.ndarray, transform: np.ndarray |
     return part
 
 
+def glass_texel_mask(matid_uv: np.ndarray | None) -> np.ndarray | None:
+    if matid_uv is None:
+        return None
+    texels = binary_opening(matid_uv == GLASS_MATID, iterations=2)
+    if not texels.any():
+        return None
+    return np.clip(gaussian_filter(texels.astype(np.float32), 1.5), 0.0, 1.0)
+
+
+def darken_behind_glass(albedo: np.ndarray, soft: np.ndarray | None) -> np.ndarray:
+    if soft is None:
+        return albedo
+    interior = albedo * 0.22 + GLASS_INTERIOR_TINT
+    return albedo * (1.0 - soft[..., None]) + interior * soft[..., None]
+
+
+def glass_part(uvs: np.ndarray, faces: np.ndarray, soft: np.ndarray) -> tuple[np.ndarray, Image.Image] | None:
+    tinted = Image.fromarray(((soft > 0.01) * 255).astype(np.uint8), mode="L")
+    corners = (trimesh.visual.color.uv_to_color(uvs, tinted)[:, 0] > 127)[faces].any(axis=1)
+    keep = corners | (trimesh.visual.color.uv_to_color(uvs[faces].mean(axis=1), tinted)[:, 0] > 127)
+    if not keep.any():
+        return None
+    rgba = np.zeros((*soft.shape, 4), dtype=np.uint8)
+    rgba[..., :3] = np.round(np.array(GLASS_SHELL_TINT) * 255).astype(np.uint8)
+    rgba[..., 3] = np.round(soft * GLASS_SHELL_ALPHA * 255).astype(np.uint8)
+    return keep, Image.fromarray(rgba, mode="RGBA")
+
+
+def glass_shell(mesh: trimesh.Trimesh, keep: np.ndarray, image: Image.Image) -> trimesh.Trimesh:
+    # the shell rides on welded normals so creased hull edges do not tear it open
+    shell = face_subset(mesh, keep)
+    _, welded = np.unique(np.round(shell.vertices, 6), axis=0, return_inverse=True)
+    welded = welded.reshape(-1)
+    summed = np.zeros((welded.max() + 1, 3))
+    np.add.at(summed, welded, shell.vertex_normals)
+    normals = summed[welded] / np.maximum(np.linalg.norm(summed[welded], axis=1, keepdims=True), 1e-9)
+    faces = shell.faces
+    if float(np.sum(normals * (shell.vertices - mesh.centroid), axis=1).mean()) < 0:
+        normals, faces = -normals, faces[:, ::-1]
+    offset = GLASS_SHELL_OFFSET * float(mesh.extents.max())
+    out = trimesh.Trimesh(vertices=shell.vertices + normals * offset, faces=faces, vertex_normals=normals, process=False)
+    material = trimesh.visual.material.PBRMaterial(
+        baseColorTexture=image, metallicFactor=0.0, roughnessFactor=0.03, alphaMode="BLEND", doubleSided=False
+    )
+    out.visual = trimesh.visual.TextureVisuals(uv=shell.visual.uv, material=material)
+    return out
+
+
 def ship_parts_for_glb(mesh: trimesh.Trimesh) -> trimesh.Trimesh | trimesh.Scene:
     part = mesh.metadata.pop("spin_part", None)
-    if part is None or not part[0].any() or part[0].all():
+    glass = mesh.metadata.pop("glass_part", None)
+    spins = part is not None and part[0].any() and not part[0].all()
+    if not spins and glass is None:
         return mesh
-    spin, frame = part
+    spin = part[0] if spins else np.zeros(len(mesh.faces), dtype=bool)
     scene = trimesh.Scene()
     scene.add_geometry(face_subset(mesh, ~spin), geom_name="hull", node_name="hull")
-    scene.add_geometry(face_subset(mesh, spin, np.linalg.inv(frame)), geom_name="spin", node_name="spin", transform=frame)
+    if spins:
+        frame = part[1]
+        scene.add_geometry(face_subset(mesh, spin, np.linalg.inv(frame)), geom_name="spin", node_name="spin", transform=frame)
+    if glass is not None and (glass[0] & ~spin).any():
+        scene.add_geometry(glass_shell(mesh, glass[0] & ~spin, glass[1]), geom_name="glass", node_name="glass")
     return scene
 
 

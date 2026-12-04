@@ -281,6 +281,88 @@ class ShipAnimationPartsTest(unittest.TestCase):
         self.assertGreater(engine[0, 0], 0.0)
 
 
+class GlassCanopyTest(unittest.TestCase):
+    def canopy_ship(self):
+        import numpy as np
+        import trimesh
+
+        ship = trimesh.creation.icosphere(subdivisions=3, radius=1.0)
+        ship.unmerge_vertices()
+        uvs = np.clip(ship.vertices[:, :2] * 0.5 + 0.5, 0.0, 1.0)
+        ship.visual = trimesh.visual.TextureVisuals(uv=uvs, image=Image.new("RGB", (8, 8), (200, 200, 200)))
+        res = 128
+        matid = np.ones((res, res), dtype=np.int32)
+        matid[:, int(0.6 * res) :] = serve.GLASS_MATID
+        return ship, uvs, matid
+
+    def test_glass_texels_darken_and_select_canopy_faces(self):
+        import numpy as np
+
+        ship, uvs, matid = self.canopy_ship()
+        soft = serve.glass_texel_mask(matid)
+        self.assertIsNone(serve.glass_texel_mask(np.ones_like(matid)))
+        albedo = np.full((*matid.shape, 3), 0.8, dtype=np.float32)
+        dark = serve.darken_behind_glass(albedo, soft)
+        self.assertLess(dark[64, 120].max(), 0.3)
+        np.testing.assert_allclose(dark[64, 20], albedo[64, 20])
+        keep, image = serve.glass_part(uvs, np.asarray(ship.faces), soft)
+        x = ship.triangles_center[:, 0]
+        self.assertTrue(keep[x > 0.4].all())
+        self.assertFalse(keep[x < -0.2].any())
+        self.assertEqual(image.mode, "RGBA")
+
+    def test_light_blue_canopy_is_glass_but_small_lights_and_cool_shadow_are_not(self):
+        import numpy as np
+        from PIL import ImageDraw
+
+        img = Image.new("RGB", (400, 400), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([40, 120, 360, 280], fill=(230, 230, 232))
+        draw.rectangle([200, 220, 340, 270], fill=(105, 110, 125))
+        draw.ellipse([60, 150, 150, 250], fill=(107, 143, 168))
+        for x in (250, 280, 310):
+            draw.ellipse([x, 140, x + 6, 146], fill=(70, 150, 230))
+        draw.ellipse([300, 180, 350, 215], fill=(90, 170, 255))
+        cls = serve.decode_material_id_image(serve.generate_material_id_map(img))
+        self.assertEqual(cls[200, 105], serve.GLASS_MATID)
+        self.assertEqual(cls[197, 325], 5)
+        self.assertNotEqual(cls[143, 253], serve.GLASS_MATID)
+        self.assertNotEqual(cls[245, 270], serve.GLASS_MATID)
+
+    def test_glass_skips_spinning_faces_and_keeps_three_nodes(self):
+        import numpy as np
+
+        ship, uvs, matid = self.canopy_ship()
+        keep, image = serve.glass_part(uvs, np.asarray(ship.faces), serve.glass_texel_mask(matid))
+        spin = ship.triangles_center[:, 1] > 0.5
+        frame = np.eye(4)
+        ship.metadata["spin_part"] = (spin, frame)
+        ship.metadata["glass_part"] = (keep, image)
+        scene = serve.ship_parts_for_glb(ship)
+        self.assertEqual(set(scene.geometry), {"hull", "spin", "glass"})
+        self.assertEqual(len(scene.geometry["glass"].faces), int((keep & ~spin).sum()))
+
+    def test_glass_node_sits_outside_hull_and_survives_ogame_export(self):
+        import numpy as np
+        import trimesh
+
+        ship, uvs, matid = self.canopy_ship()
+        ship.metadata["glass_part"] = serve.glass_part(uvs, np.asarray(ship.faces), serve.glass_texel_mask(matid))
+        scene = serve.ship_parts_for_glb(ship)
+        self.assertEqual(len(scene.geometry["hull"].faces), len(ship.faces))
+        shell = scene.geometry["glass"]
+        self.assertGreater(np.linalg.norm(shell.vertices, axis=1).min(), 1.0 + 0.5 * serve.GLASS_SHELL_OFFSET * 2.0)
+        self.assertEqual(shell.visual.material.alphaMode, "BLEND")
+        scene.export(OUT_DIR / "canopy.glb")
+        models_dir = Path(tempfile.mkdtemp(prefix="fi-test-models-"))
+        with mock.patch.object(serve, "OGAME_MODELS_DIR", str(models_dir)):
+            serve.export_to_ogame({"glb_name": "canopy.glb", "ship_type": "colonyShip"})
+        out = trimesh.load(models_dir / "colonyShip.glb", force="scene")
+        self.assertEqual(out.geometry["glass"].visual.material.alphaMode, "BLEND")
+        alpha = np.asarray(out.geometry["glass"].visual.material.baseColorTexture.convert("RGBA"))[..., 3]
+        self.assertGreater(int(alpha.max()), 60)
+
+
 class ShipPlatingTest(unittest.TestCase):
     def ship(self, engine_z: float):
         import trimesh
@@ -445,6 +527,50 @@ class XatlasUnwrapTest(unittest.TestCase):
         jac = flat @ np.linalg.inv(local)
         u_scale, v_scale = np.linalg.norm(jac[:, 0], axis=1), np.linalg.norm(jac[:, 1], axis=1)
         self.assertLess(abs(float(np.log(np.median(u_scale) / np.median(v_scale)))), 0.05)
+
+
+class PhotoUpscaleTest(unittest.TestCase):
+    @unittest.skipUnless(serve.ESRGAN_WEIGHTS.is_file(), "RealESRGAN weights not installed")
+    def test_upscaled_photo_stays_aligned_with_source_pixels(self):
+        import numpy as np
+
+        blue, orange = [0.1, 0.3, 0.8], [0.9, 0.5, 0.1]
+        edges = []
+        for left, right in ((blue, orange), (orange, blue)):
+            rgb = np.zeros((64, 64, 3), dtype=np.float32)
+            rgb[:, :32], rgb[:, 32:] = left, right
+            up = serve.upscale_photo_rgb(rgb)
+            self.assertEqual(up.shape, (128, 128, 3))
+            k = up.shape[0] / rgb.shape[0]
+            row = up[32:96, :, 0].mean(axis=0)
+            mid = (row[:20].mean() + row[-20:].mean()) / 2
+            j = int(np.argmax((row >= mid) if right[0] > left[0] else (row <= mid)))
+            crossing = j - 1 + (mid - row[j - 1]) / (row[j] - row[j - 1])
+            edges.append(float(np.interp(crossing, serve.upscaled_coord(np.arange(64.0), k), np.arange(64.0))))
+        self.assertAlmostEqual(float(np.mean(edges)), 31.5, delta=0.1)
+
+    @unittest.skipUnless(serve.ESRGAN_WEIGHTS.is_file(), "RealESRGAN weights not installed")
+    def test_tiles_cover_the_whole_photo(self):
+        import numpy as np
+
+        rgb = np.full((300, 520, 3), [0.55, 0.4, 0.25], dtype=np.float32)
+        up = serve.upscale_photo_rgb(rgb)
+        self.assertEqual(up.shape, (600, 1040, 3))
+        self.assertLess(float(np.abs(up - rgb[0, 0]).max()), 0.06)
+
+    def test_oversized_photo_is_not_upscaled(self):
+        import numpy as np
+
+        rgb = np.zeros((serve.PHOTO_UPSCALE_MAX_SIDE + 1, 8, 3), dtype=np.float32)
+        self.assertIs(serve.upscale_photo_rgb(rgb), rgb)
+
+    def test_missing_weights_leave_the_photo_untouched(self):
+        import numpy as np
+        from pathlib import Path
+
+        rgb = np.random.default_rng(0).random((16, 16, 3)).astype(np.float32)
+        with mock.patch.object(serve, "ESRGAN_WEIGHTS", Path("/nonexistent/esrgan.pth")):
+            self.assertIs(serve.upscale_photo_rgb(rgb), rgb)
 
 
 class RequestGateTest(unittest.TestCase):

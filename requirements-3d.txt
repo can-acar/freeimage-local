@@ -20,3 +20,4 @@ hy3dgen @ git+https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git@f8db63096c8282c
 ./vendor/stable-fast-3d/texture_baker
 ./vendor/stable-fast-3d/uv_unwrapper
 xatlas==0.0.11
+spandrel==0.4.2
