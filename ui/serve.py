@@ -21,6 +21,7 @@ import pyfqmr
 import torch
 import torch.nn.functional as F
 import trimesh
+import xatlas
 from PIL import Image, ImageOps
 from scipy.ndimage import binary_dilation, binary_erosion, binary_fill_holes, distance_transform_edt, gaussian_filter, map_coordinates, maximum_filter, sobel
 from scipy.spatial import cKDTree
@@ -1180,6 +1181,28 @@ def blend_tangent_normals_rnm(base_rgb: np.ndarray, detail_rgb: np.ndarray) -> n
     return np.clip(out * 0.5 + 0.5, 0.0, 1.0).astype(np.float32)
 
 
+def xatlas_unwrapper(resolution: int):
+    def unwrap(v_pos: torch.Tensor, v_nrm: torch.Tensor, t_pos_idx: torch.Tensor, island_padding: float):
+        atlas = xatlas.Atlas()
+        atlas.add_mesh(v_pos.detach().cpu().numpy().astype(np.float32), t_pos_idx.detach().cpu().numpy().astype(np.uint32))
+        chart_options = xatlas.ChartOptions()
+        chart_options.max_iterations = 4
+        pack_options = xatlas.PackOptions()
+        pack_options.resolution = resolution
+        pack_options.padding = 11
+        pack_options.bilinear = True
+        atlas.generate(chart_options, pack_options)
+        assert atlas.atlas_count == 1, f"xatlas split the mesh over {atlas.atlas_count} atlas pages"
+        _, indices, uvs = atlas[0]
+        uvs = uvs * (np.array([atlas.width, atlas.height], dtype=np.float32) / max(atlas.width, atlas.height))
+        return (
+            torch.from_numpy(np.ascontiguousarray(uvs)).to(v_pos.device, dtype=v_pos.dtype),
+            torch.from_numpy(indices.astype(np.int64)).to(t_pos_idx.device, dtype=t_pos_idx.dtype),
+        )
+
+    return unwrap
+
+
 def bake_sf3d_triplane_onto_mesh(
     sf3d_model,
     scene_codes,
@@ -1248,6 +1271,7 @@ def bake_sf3d_triplane_onto_mesh(
         v_pos_t = torch.from_numpy(welded_verts).to(sf3d_model.device, dtype=torch.float32)
         t_idx_t = torch.from_numpy(welded_faces).to(sf3d_model.device, dtype=torch.int64)
         sf3d_mesh = Mesh(v_pos_t, t_idx_t)
+        sf3d_mesh.unwrapper = xatlas_unwrapper(bake_resolution)
         sf3d_mesh.unwrap_uv()
         if len(smooth_unwelded_normals) == sf3d_mesh.v_pos.shape[0]:
             sf3d_mesh._v_nrm = torch.from_numpy(smooth_unwelded_normals.copy()).to(
@@ -1257,6 +1281,7 @@ def bake_sf3d_triplane_onto_mesh(
 
         rast = sf3d_model.baker.rasterize(sf3d_mesh.v_tex, sf3d_mesh.t_pos_idx, bake_resolution)
         bake_mask = sf3d_model.baker.get_mask(rast)
+        uv_used = float(bake_mask.float().mean())
         pos_bake = sf3d_model.baker.interpolate(sf3d_mesh.v_pos, rast, sf3d_mesh.t_pos_idx)
         gb_pos = pos_bake[bake_mask]
 
@@ -1323,8 +1348,9 @@ def bake_sf3d_triplane_onto_mesh(
             roughness_val = float(decoded["roughness"].squeeze().cpu().item())
 
         uv_matid_fg = None
+        photo_iou = photo_coverage = None
         if source_rgba is not None and len(albedo_fg_np) > 0:
-            albedo_fg_np, _, _, _, uv_matid_fg, plating_relief = project_photo_onto_uv_pixels(
+            albedo_fg_np, photo_iou, photo_coverage, _, uv_matid_fg, plating_relief = project_photo_onto_uv_pixels(
                 welded_gltf_mesh,
                 gb_world_pos,
                 gb_world_nrm,
@@ -1543,6 +1569,11 @@ def bake_sf3d_triplane_onto_mesh(
         process=False,
     )
     out_mesh.visual = trimesh.visual.TextureVisuals(uv=uvs_np, image=albedo_img, material=material)
+    out_mesh.metadata["texture_stats"] = {
+        "uv_used": round(uv_used, 3),
+        "photo_iou": None if photo_iou is None else round(photo_iou, 3),
+        "photo_coverage": None if photo_coverage is None else round(photo_coverage, 3),
+    }
     if matid_uv_np is not None and (matid_uv_np == SPIN_MATID).any():
         spin_texels = Image.fromarray((matid_uv_np == SPIN_MATID).astype(np.uint8) * 255, mode="L")
         face_uv = uvs_np[faces_unwelded].mean(axis=1)
@@ -2444,6 +2475,7 @@ def generate_3d_mesh(body: dict) -> dict:
 
             albedo_image.save(OUT / tex_name)
             spin_status = out_mesh.metadata.pop("spin_status", None)
+            texture_stats = out_mesh.metadata.pop("texture_stats", None)
             ship_parts_for_glb(out_mesh).export(str(OUT / glb_name), file_type="glb")
             out_mesh.export(str(OUT / obj_name), file_type="obj")
             secs = round(time.time() - t0, 2)
@@ -2460,6 +2492,7 @@ def generate_3d_mesh(body: dict) -> dict:
         "matid_url": matid_url,
         "material_regions": material_regions,
         "spin": spin_status,
+        "texture_stats": texture_stats,
         "texture_url": f"/outputs/{tex_name}",
         "glb_url": f"/outputs/{glb_name}",
         "obj_url": f"/outputs/{obj_name}",

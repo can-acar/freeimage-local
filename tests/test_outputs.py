@@ -397,6 +397,56 @@ class ShipSkeletonTest(unittest.TestCase):
         base.assert_not_called()
 
 
+class XatlasUnwrapTest(unittest.TestCase):
+    @staticmethod
+    def unwrap(hull, resolution):
+        import numpy as np
+        import torch
+        from sf3d.models.mesh import Mesh
+
+        mesh = Mesh(torch.from_numpy(np.asarray(hull.vertices, np.float32)), torch.from_numpy(np.asarray(hull.faces, np.int64)))
+        mesh.unwrapper = serve.xatlas_unwrapper(resolution)
+        mesh.unwrap_uv()
+        return mesh.v_tex.numpy().reshape(-1, 3, 2), mesh.v_pos.numpy().reshape(-1, 3, 3)
+
+    def test_xatlas_uvs_follow_face_order_and_fill_the_atlas(self):
+        import numpy as np
+        from PIL import ImageDraw
+        from ship_skeletons import skeleton_mesh
+
+        hull = skeleton_mesh("cruiser")
+        uv, pos = self.unwrap(hull, 1024)
+        self.assertEqual(len(uv), len(hull.faces))
+        self.assertTrue(((uv >= 0) & (uv <= 1)).all())
+
+        def angles(tri):
+            e = [tri[:, (k + 1) % 3] - tri[:, k] for k in range(3)]
+            cos = [np.sum(-e[k - 1] * e[k], axis=1) / (np.linalg.norm(e[k - 1], axis=1) * np.linalg.norm(e[k], axis=1) + 1e-12) for k in range(3)]
+            return np.degrees(np.arccos(np.clip(np.stack(cos, 1), -1, 1)))
+
+        self.assertLess(float(np.median(np.abs(angles(pos) - angles(uv)))), 5.0)
+        img = Image.new("L", (512, 512))
+        draw = ImageDraw.Draw(img)
+        for tri in uv:
+            draw.polygon([tuple(p) for p in tri * 511], fill=255)
+        self.assertGreater(np.asarray(img).mean() / 255, 0.4)
+
+    def test_non_square_atlas_keeps_u_and_v_texel_density_equal(self):
+        import numpy as np
+        import trimesh
+
+        uv, pos = self.unwrap(trimesh.creation.box(), 256)
+        e1, e2 = pos[:, 1] - pos[:, 0], pos[:, 2] - pos[:, 0]
+        x = e1 / np.linalg.norm(e1, axis=1, keepdims=True)
+        y = np.cross(np.cross(e1, e2), e1)
+        y /= np.linalg.norm(y, axis=1, keepdims=True)
+        local = np.stack([np.stack([np.sum(e * x, 1), np.sum(e * y, 1)], 1) for e in (e1, e2)], 2)
+        flat = np.stack([uv[:, 1] - uv[:, 0], uv[:, 2] - uv[:, 0]], 2)
+        jac = flat @ np.linalg.inv(local)
+        u_scale, v_scale = np.linalg.norm(jac[:, 0], axis=1), np.linalg.norm(jac[:, 1], axis=1)
+        self.assertLess(abs(float(np.log(np.median(u_scale) / np.median(v_scale)))), 0.05)
+
+
 class RequestGateTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
