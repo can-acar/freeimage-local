@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 OUT_DIR = Path(tempfile.mkdtemp(prefix="fi-test-out-"))
@@ -122,6 +123,99 @@ class OgameExportTest(unittest.TestCase):
         out = trimesh.load(models_dir / "cruiser.glb", force="scene").to_geometry()
         self.assertEqual(len(out.faces), len(hull.faces))
         self.assertLess(float(np.abs(out.vertices[:, 1]).max()), 1.0)
+
+
+class ShipAnimationPartsTest(unittest.TestCase):
+    def colony_ship(self):
+        import numpy as np
+        import trimesh
+
+        hull = trimesh.creation.cylinder(radius=0.3, height=4.0, sections=24)
+        ring = trimesh.creation.annulus(r_min=1.0, r_max=1.2, height=0.3, sections=48)
+        mast = trimesh.creation.box(extents=[0.1, 1.6, 0.1])
+        mast.apply_translation([0.0, 1.0, -1.2])
+        parts = [hull, ring, mast]
+        ship = trimesh.util.concatenate(parts)
+        ship.unmerge_vertices()
+        ship.visual = trimesh.visual.TextureVisuals(
+            uv=np.random.default_rng(0).random((len(ship.vertices), 2)),
+            image=Image.new("RGB", (8, 8), (200, 40, 40)),
+        )
+        n_hull, n_ring = len(hull.faces), len(ring.faces)
+        ring_faces = np.zeros(len(ship.faces), dtype=bool)
+        ring_faces[n_hull : n_hull + n_ring] = True
+        return ship, ring_faces
+
+    def test_half_painted_tilted_ring_selects_the_whole_ring_and_its_axis(self):
+        import numpy as np
+        import trimesh
+
+        ship, ring_faces = self.colony_ship()
+        tilt = trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])
+        tilt[:3, 3] = [0.2, -0.1, 0.3]
+        ship.apply_transform(tilt)
+        seed = ring_faces & (ship.triangles_center[:, 0] > 0.2)
+        mask, frame = serve.spin_part(np.asarray(ship.vertices), np.asarray(ship.faces), seed)
+        np.testing.assert_array_equal(mask, ring_faces)
+        self.assertAlmostEqual(abs(float(frame[:3, 2] @ tilt[:3, 2])), 1.0, places=3)
+        np.testing.assert_allclose(frame[:3, 3], tilt[:3, 3], atol=0.05)
+
+    def test_fat_torus_is_split_but_long_drum_is_rejected(self):
+        import numpy as np
+        import trimesh
+
+        torus = trimesh.creation.torus(major_radius=0.65, minor_radius=0.2, major_sections=48, minor_sections=16)
+        seed = torus.triangles_center[:, 0] > -0.3
+        mask, frame = serve.spin_part(np.asarray(torus.vertices), np.asarray(torus.faces), seed)
+        self.assertTrue(mask.all())
+        self.assertAlmostEqual(abs(float(frame[2, 2])), 1.0, places=3)
+        drum = trimesh.creation.cylinder(radius=0.4, height=2.0, sections=32)
+        self.assertIsNone(serve.spin_part(np.asarray(drum.vertices), np.asarray(drum.faces), drum.triangles_center[:, 0] > 0))
+
+    def test_split_keeps_custom_normals_and_uvs(self):
+        import numpy as np
+
+        ship, ring_faces = self.colony_ship()
+        normals = np.random.default_rng(2).normal(size=(len(ship.vertices), 3))
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        ship.vertex_normals = normals
+        uv = np.asarray(ship.visual.uv)
+        ship.metadata["spin_part"] = serve.spin_part(np.asarray(ship.vertices), np.asarray(ship.faces), ring_faces)
+        scene = serve.ship_parts_for_glb(ship)
+        self.assertNotIn("spin_part", ship.metadata)
+        for name, keep in (("hull", ~ring_faces), ("spin", ring_faces)):
+            part = scene.geometry[name]
+            rot = scene.graph[name][0][:3, :3]
+            corners = ship.faces[keep].reshape(-1)
+            np.testing.assert_allclose(part.vertex_normals @ rot.T, normals[corners], atol=1e-6)
+            np.testing.assert_allclose(part.visual.uv, uv[corners], atol=1e-6)
+
+    def test_ogame_export_keeps_spin_node_and_adds_tail_engine(self):
+        import numpy as np
+        import trimesh
+
+        ship, ring_faces = self.colony_ship()
+        ship.metadata["spin_part"] = serve.spin_part(np.asarray(ship.vertices), np.asarray(ship.faces), ring_faces)
+        serve.ship_parts_for_glb(ship).export(OUT_DIR / "colony.glb")
+        models_dir = Path(tempfile.mkdtemp(prefix="fi-test-models-"))
+        with mock.patch.object(serve, "OGAME_MODELS_DIR", str(models_dir)):
+            serve.export_to_ogame({"glb_name": "colony.glb", "ship_type": "colonyShip"})
+
+        raw = (models_dir / "colonyShip.glb").read_bytes()
+        tree = json.loads(raw[20 : 20 + int.from_bytes(raw[12:16], "little")])
+        nodes = {n.get("name"): n for n in tree["nodes"]}
+        self.assertIn("spin", nodes)
+        self.assertIn("hull", nodes)
+        self.assertEqual(len(tree["images"]), 1)
+        out = trimesh.load(models_dir / "colonyShip.glb", force="scene")
+        self.assertEqual(len(out.geometry["spin"].faces), int(ring_faces.sum()))
+        spin_world = out.graph["spin"][0]
+        self.assertAlmostEqual(abs(float(spin_world[2, 2])), 1.0, places=3)
+        engine = np.array(nodes["engine_0"]["matrix"]).reshape(4, 4).T
+        z_min = out.to_geometry().bounds[0][2]
+        self.assertAlmostEqual(engine[2, 3], z_min, delta=0.05)
+        self.assertLess(abs(engine[0, 3]) + abs(engine[1, 3]), 0.05)
+        self.assertGreater(engine[0, 0], 0.0)
 
 
 class ShipPlatingTest(unittest.TestCase):

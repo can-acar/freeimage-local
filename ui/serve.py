@@ -790,7 +790,7 @@ def project_photo_onto_uv_pixels(
         matid_full = np.asarray(material_id_2d, dtype=np.int32)
         if matid_full.shape != (src_h, src_w):
             matid_full = np.asarray(
-                Image.fromarray(np.clip(matid_full, 0, 5).astype(np.uint8), mode="L").resize(
+                Image.fromarray(np.clip(matid_full, 0, SPIN_MATID).astype(np.uint8), mode="L").resize(
                     (src_w, src_h), Image.Resampling.NEAREST
                 ),
                 dtype=np.int32,
@@ -989,6 +989,8 @@ def synthesize_pbr_detail_maps(
     hp = (lum - gaussian_filter(lum, sigma=6.0)).astype(np.float32)
 
     regions = material_regions or {}
+    if matid_uv is not None:
+        matid_uv = np.where(matid_uv == SPIN_MATID, 1, matid_uv)
     hull_style = str(regions.get("hull", "auto")).strip()
     if matid_uv is not None and hull_style in ("brushed_titanium", "dark_carbon"):
         hull_mask = matid_uv == 1
@@ -1524,6 +1526,12 @@ def bake_sf3d_triplane_onto_mesh(
         process=False,
     )
     out_mesh.visual = trimesh.visual.TextureVisuals(uv=uvs_np, image=albedo_img, material=material)
+    if matid_uv_np is not None and (matid_uv_np == SPIN_MATID).any():
+        spin_texels = Image.fromarray((matid_uv_np == SPIN_MATID).astype(np.uint8) * 255, mode="L")
+        face_uv = uvs_np[faces_unwelded].mean(axis=1)
+        seed = trimesh.visual.color.uv_to_color(face_uv, spin_texels)[:, 0] > 127
+        out_mesh.metadata["spin_part"] = spin_part(verts_gltf, faces_unwelded, seed)
+        out_mesh.metadata["spin_status"] = "rejected" if out_mesh.metadata["spin_part"] is None else "split"
     return out_mesh, albedo_img
 
 
@@ -1964,9 +1972,11 @@ MATID_PALETTE = np.array(
         [71, 85, 105],
         [245, 158, 11],
         [0, 245, 212],
+        [217, 70, 239],
     ],
     dtype=np.uint8,
 )
+SPIN_MATID = 6
 
 REGION_PROMPT_PHRASES = {
     "hull": {
@@ -2058,7 +2068,7 @@ def decode_material_id_image(matid_img: Image.Image) -> np.ndarray:
     arr = np.asarray(matid_img.convert("RGBA"), dtype=np.int32)
     fg = arr[:, :, 3] > 64
     rgb = arr[:, :, :3][:, :, None, :]
-    pal = MATID_PALETTE[1:6].astype(np.int32)[None, None, :, :]
+    pal = MATID_PALETTE[1:].astype(np.int32)[None, None, :, :]
     dist2 = np.sum((rgb - pal) ** 2, axis=-1)
     nearest = (np.argmin(dist2, axis=-1) + 1).astype(np.int32)
     return np.where(fg, nearest, 0).astype(np.int32)
@@ -2402,7 +2412,8 @@ def generate_3d_mesh(body: dict) -> dict:
                     engine_label = "Hunyuan3D-2mini + Sci-Fi Atlas"
 
             albedo_image.save(OUT / tex_name)
-            out_mesh.export(str(OUT / glb_name), file_type="glb")
+            spin_status = out_mesh.metadata.pop("spin_status", None)
+            ship_parts_for_glb(out_mesh).export(str(OUT / glb_name), file_type="glb")
             out_mesh.export(str(OUT / obj_name), file_type="obj")
             secs = round(time.time() - t0, 2)
         finally:
@@ -2417,6 +2428,7 @@ def generate_3d_mesh(body: dict) -> dict:
         "rgba_image_url": f"/outputs/{rgba_name}",
         "matid_url": matid_url,
         "material_regions": material_regions,
+        "spin": spin_status,
         "texture_url": f"/outputs/{tex_name}",
         "glb_url": f"/outputs/{glb_name}",
         "obj_url": f"/outputs/{obj_name}",
@@ -2500,8 +2512,127 @@ def orient_ship_nose_to_pos_z(scene: trimesh.Scene) -> None:
     scene.apply_transform(rot)
 
 
+def spin_part(vertices: np.ndarray, faces: np.ndarray, seed: np.ndarray, min_seed: int = 12) -> tuple[np.ndarray, np.ndarray] | None:
+    # shortcut: the axis is the painted area's flattest direction, right for rings, tori and discs; long drums are rejected
+    if int(seed.sum()) < min_seed:
+        return None
+    tri = vertices[faces]
+    centroids = tri.mean(axis=1)
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    areas = 0.5 * np.linalg.norm(cross, axis=1) + 1e-12
+    normals = cross / (2 * areas[:, None])
+    pts, w = centroids[seed], areas[seed]
+    mean = (pts * w[:, None]).sum(axis=0) / w.sum()
+    spread, basis = np.linalg.eigh(((pts - mean) * w[:, None]).T @ (pts - mean))
+    if spread[0] > 0.6 * spread[1]:
+        return None
+    axis = basis[:, 0] * np.sign(basis[np.argmax(np.abs(basis[:, 0])), 0])
+    u = basis[:, 2]
+    v = np.cross(axis, u)
+    in_plane = np.stack([u, v], axis=1)
+    pad = 0.02 * float(np.ptp(vertices, axis=0).max())
+
+    def fit_circle(sel: np.ndarray) -> tuple[np.ndarray, float, float]:
+        flat = (centroids[sel] - mean) @ in_plane
+        (a, b, c), *_ = np.linalg.lstsq(np.c_[2 * flat, np.ones(len(flat))], (flat**2).sum(axis=1), rcond=None)
+        r = float(np.sqrt(max(c + a * a + b * b, 1e-12)))
+        rms = float(np.sqrt(np.mean((np.linalg.norm(flat - [a, b], axis=1) - r) ** 2)))
+        return mean + a * u + b * v, r, rms
+
+    def select(center: np.ndarray) -> np.ndarray:
+        rel = centroids - center
+        height = rel @ axis
+        planar = rel - height[:, None] * axis
+        radius = np.linalg.norm(planar, axis=1)
+        r_lo, r_hi = np.percentile(radius[seed], [5, 95])
+        mask = (height >= height[seed].min() - pad) & (height <= height[seed].max() + pad)
+        mask &= (radius >= r_lo - pad) & (radius <= r_hi + pad)
+        tube = center + planar * (0.5 * (r_lo + r_hi) / np.maximum(radius, 1e-9))[:, None]
+        away = centroids - tube
+        away /= np.maximum(np.linalg.norm(away, axis=1, keepdims=True), 1e-9)
+        return mask & (np.abs((normals * away).sum(axis=1)) > 0.5)
+
+    center, fit_radius, rms = fit_circle(seed)
+    if rms > 0.25 * fit_radius:
+        return None
+    mask = select(center)
+    for _ in range(5):
+        center, _, _ = fit_circle(mask)
+        grown = select(center)
+        if (grown == mask).all():
+            break
+        mask = grown
+    frame = np.eye(4)
+    frame[:3, :3] = np.stack([u, v, axis], axis=1)
+    frame[:3, 3] = center
+    return mask, frame
+
+
+def face_subset(mesh: trimesh.Trimesh, keep: np.ndarray, transform: np.ndarray | None = None) -> trimesh.Trimesh:
+    corners = mesh.faces[keep].reshape(-1)
+    verts = mesh.vertices[corners]
+    normals = mesh.vertex_normals[corners]
+    if transform is not None:
+        verts = trimesh.transform_points(verts, transform)
+        normals = normals @ transform[:3, :3].T
+    part = trimesh.Trimesh(
+        vertices=verts, faces=np.arange(len(corners)).reshape(-1, 3), vertex_normals=normals, process=False
+    )
+    uv = getattr(mesh.visual, "uv", None)
+    if uv is not None:
+        part.visual = trimesh.visual.TextureVisuals(uv=uv[corners], material=mesh.visual.material)
+    return part
+
+
+def ship_parts_for_glb(mesh: trimesh.Trimesh) -> trimesh.Trimesh | trimesh.Scene:
+    part = mesh.metadata.pop("spin_part", None)
+    if part is None or not part[0].any() or part[0].all():
+        return mesh
+    spin, frame = part
+    scene = trimesh.Scene()
+    scene.add_geometry(face_subset(mesh, ~spin), geom_name="hull", node_name="hull")
+    scene.add_geometry(face_subset(mesh, spin, np.linalg.inv(frame)), geom_name="spin", node_name="spin", transform=frame)
+    return scene
+
+
+def add_engine_anchors(scene: trimesh.Scene, max_engines: int = 4) -> None:
+    from scipy.cluster.hierarchy import fcluster, linkage
+
+    mesh = scene.to_geometry()
+    if len(mesh.faces) < 8:
+        return
+    lo, hi = mesh.bounds
+    length, width = float(hi[2] - lo[2]), float(max(hi[0] - lo[0], hi[1] - lo[1]))
+    if min(hi[0] - lo[0], hi[1] - lo[1]) > 0.85 * length:
+        return
+    centroids, normals, areas = mesh.triangles_center, mesh.face_normals, mesh.area_faces
+    tail = (centroids[:, 2] < lo[2] + 0.03 * length) & (normals[:, 2] < -0.3)
+    if int(tail.sum()) < 3:
+        return
+    largest = np.flatnonzero(tail)[np.argsort(areas[tail])[::-1][:2000]]
+    pts, z, w = centroids[largest][:, :2], centroids[largest][:, 2], areas[largest]
+    labels = fcluster(linkage(pts, "single"), t=0.03 * width, criterion="distance")
+    totals = np.bincount(labels, weights=w)
+    found = []
+    for c in np.argsort(totals)[::-1]:
+        if totals[c] < 0.05 * w.sum():
+            break
+        sel = labels == c
+        xy = (pts[sel] * w[sel, None]).sum(axis=0) / w[sel].sum()
+        radius = float(np.sqrt(totals[c] / np.pi))
+        if all(np.linalg.norm(xy - f[0]) > f[1] for f in found):
+            found.append((xy, radius, float(z[sel].min())))
+    mirrored = [f for f in found if abs(f[0][0]) < 0.1 * width or any(abs(f[0][0] + g[0][0]) < 0.1 * width for g in found if g is not f)]
+    for i, (xy, radius, z_min) in enumerate(mirrored[:max_engines]):
+        matrix = trimesh.transformations.translation_matrix([xy[0], xy[1], z_min])
+        scene.graph.update(frame_from=scene.graph.base_frame, frame_to=f"engine_{i}", matrix=matrix @ np.diag([radius, radius, radius, 1.0]))
+
+
 def drop_floating_debris(scene: trimesh.Scene, min_share: float = 0.01) -> None:
-    for geom in scene.geometry.values():
+    # shortcut: split ships are skipped, since pods joined to the hull only through the spin part would look like debris
+    if "spin" in scene.geometry:
+        return
+    for name, geom in list(scene.geometry.items()):
         if not isinstance(geom, trimesh.Trimesh) or len(geom.faces) == 0:
             continue
         _, welded_index = np.unique(np.round(geom.vertices, 6), axis=0, return_inverse=True)
@@ -2510,8 +2641,7 @@ def drop_floating_debris(scene: trimesh.Scene, min_share: float = 0.01) -> None:
         labels = trimesh.graph.connected_component_labels(adjacency, node_count=len(welded_faces))
         keep = np.bincount(labels)[labels] >= min_share * len(welded_faces)
         if not keep.all():
-            geom.update_faces(keep)
-            geom.remove_unreferenced_vertices()
+            scene.geometry[name] = face_subset(geom, keep)
 
 
 def export_to_ogame(body: dict) -> dict:
@@ -2529,6 +2659,7 @@ def export_to_ogame(body: dict) -> dict:
     scene = trimesh.load(OUT / glb_name, force="scene")
     drop_floating_debris(scene)
     orient_ship_nose_to_pos_z(scene)
+    add_engine_anchors(scene)
     scene.export(str(target_path), file_type="glb", extension_webp=True)
     return {"success": True, "shipType": ship_type, "targetPath": str(target_path)}
 
