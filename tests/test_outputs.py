@@ -263,6 +263,77 @@ class ShipPlatingTest(unittest.TestCase):
         np.testing.assert_allclose(dh_bake, dh_world * scale, rtol=1e-4, atol=1e-9)
 
 
+class ShipSkeletonTest(unittest.TestCase):
+    def test_ship_skeletons_are_mirror_symmetric_with_engines_at_negative_z(self):
+        import numpy as np
+        from scipy.spatial import cKDTree
+
+        import ship_skeletons
+
+        for name in ship_skeletons.SKELETONS:
+            verts = np.asarray(ship_skeletons.skeleton_mesh(name).vertices)
+            if name != "deathstar":
+                mirrored = verts * [-1.0, 1.0, 1.0]
+                self.assertLess(float(cKDTree(verts).query(mirrored)[0].max()), 1e-6, name)
+                self.assertEqual(serve.ship_tail_sign(verts, 2), -1.0, name)
+            img = np.asarray(ship_skeletons.render_skeleton(name, 320, 256))
+            self.assertEqual(img.shape, (256, 320, 3))
+            covered = float((img.min(axis=2) < 250).mean())
+            self.assertTrue(0.05 < covered < 0.7, (name, covered))
+
+    def test_hull_tone_follows_first_hull_colour_not_the_background(self):
+        import ship_skeletons
+
+        self.assertEqual(ship_skeletons.hull_tone_for("white cruiser, dark armored cockpit"), ship_skeletons.HULL)
+        self.assertEqual(ship_skeletons.hull_tone_for("armored battlecruiser, isolated on pure white background"), ship_skeletons.MID_GREY)
+        self.assertNotEqual(ship_skeletons.hull_tone_for("dark grey sphere, plain white studio background"), ship_skeletons.MID_GREY)
+
+    def test_generate_sends_skeleton_render_to_img2img(self):
+        sent = {}
+        buf = io.BytesIO()
+        Image.new("RGB", (256, 256), (255, 255, 255)).save(buf, format="PNG")
+        reply = json.dumps({"images": [base64.b64encode(buf.getvalue()).decode()]}).encode()
+
+        def fake_urlopen(req, timeout=None):
+            sent["url"] = req.full_url
+            sent["body"] = json.loads(req.data)
+            return io.BytesIO(reply)
+
+        with mock.patch.object(serve, "check_sd_server", return_value=True), mock.patch.object(serve.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(ValueError):
+                serve.generate_2d_image({"prompt": "ship", "width": 256, "height": 256, "ship_skeleton": "../x"})
+            meta = serve.generate_2d_image({"prompt": "ship", "width": 256, "height": 256, "ship_skeleton": "cruiser"})
+
+        self.assertTrue(sent["url"].endswith("/sdapi/v1/img2img"))
+        self.assertEqual(sent["body"]["denoising_strength"], serve.SKELETON_STRENGTH)
+        init = Image.open(io.BytesIO(base64.b64decode(sent["body"]["init_images"][0])))
+        self.assertEqual(init.size, (256, 256))
+        self.assertEqual(meta["ship_skeleton"], "cruiser")
+        self.assertEqual(meta["mode"], "img2img")
+
+    def test_diffusers_fallback_runs_img2img_on_the_shared_components(self):
+        import diffusers
+
+        calls = {}
+
+        class FakeImg2Img:
+            def __init__(self, **components):
+                calls["components"] = components
+
+            def __call__(self, **kwargs):
+                calls["kwargs"] = kwargs
+                return mock.Mock(images=[Image.new("RGB", (320, 256), (255, 255, 255))])
+
+        base = mock.Mock(components={"vae": object(), "transformer": object()})
+        with mock.patch.object(serve, "check_sd_server", return_value=False), mock.patch.object(serve, "get_zimage_pipeline", return_value=base), mock.patch.object(diffusers, "ZImageImg2ImgPipeline", FakeImg2Img):
+            serve.generate_2d_image({"prompt": "ship", "width": 320, "height": 256, "ship_skeleton": "lightFighter"})
+
+        self.assertEqual(calls["components"], base.components)
+        self.assertEqual(calls["kwargs"]["strength"], serve.SKELETON_STRENGTH)
+        self.assertEqual(calls["kwargs"]["image"].size, (320, 256))
+        base.assert_not_called()
+
+
 class RequestGateTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

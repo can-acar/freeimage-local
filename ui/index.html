@@ -961,6 +961,18 @@
           <span>Ship hull plating on sides the image does not show</span>
           <input type="checkbox" id="ship-plating" checked>
         </label>
+        <div style="margin-top:8px;">
+          <div class="section-label">Ship skeleton (shapes the 2D concept)</div>
+          <select id="ship-skeleton">
+            <option value="" selected>None</option>
+            <option value="cruiser">Cruiser</option>
+            <option value="battlecruiser">Battlecruiser</option>
+            <option value="lightFighter">Light Fighter</option>
+            <option value="largeCargo">Large Cargo</option>
+            <option value="colonyShip">Colony Ship</option>
+            <option value="deathstar">Deathstar</option>
+          </select>
+        </div>
       </div>
 
       <div id="image-section" class="card">
@@ -2089,6 +2101,7 @@
             {
               prompt: item.prompt || $('#prompt-input').value.trim(),
               auto_isolate_prompt: $('#auto-isolate').checked,
+              ship_skeleton: $('#ship-skeleton').value,
               material_regions: getMaterialRegions(),
               steps_3d: Number($('#steps-3d').value),
               octree_resolution: Number($('#octree-res').value),
@@ -2110,6 +2123,7 @@
             steps: Number($('#steps-2d').value),
             seed: '',
             anatomy_guard: $('#anatomy-guard').checked,
+            ship_skeleton: $('#ship-skeleton').value,
             material_regions: getMaterialRegions(),
           },
           'Re-rendering 2D image'
@@ -2357,6 +2371,7 @@
           {
             prompt: $('#prompt-input').value.trim(),
             auto_isolate_prompt: $('#auto-isolate').checked,
+            ship_skeleton: $('#ship-skeleton').value,
             material_regions: getMaterialRegions(),
             steps_3d: Number($('#steps-3d').value),
             octree_resolution: Number($('#octree-res').value),
@@ -2377,6 +2392,7 @@
             steps: Number($('#steps-2d').value),
             seed: $('#seed-2d').value.trim(),
             anatomy_guard: $('#anatomy-guard').checked,
+            ship_skeleton: $('#ship-skeleton').value,
             material_regions: getMaterialRegions(),
           },
           'Running Z-Image Turbo INT8'

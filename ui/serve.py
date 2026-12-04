@@ -25,6 +25,8 @@ from PIL import Image, ImageOps
 from scipy.ndimage import binary_dilation, binary_erosion, binary_fill_holes, distance_transform_edt, gaussian_filter, map_coordinates, maximum_filter, sobel
 from scipy.spatial import cKDTree
 
+from ship_skeletons import SKELETONS, hull_tone_for, render_skeleton
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SF3D_ROOT = ROOT / "vendor" / "stable-fast-3d"
@@ -1977,6 +1979,7 @@ MATID_PALETTE = np.array(
     dtype=np.uint8,
 )
 SPIN_MATID = 6
+SKELETON_STRENGTH = 0.7
 
 REGION_PROMPT_PHRASES = {
     "hull": {
@@ -2144,6 +2147,13 @@ def generate_2d_image(body: dict) -> dict:
     steps = max(1, min(int(body.get("steps", 6)), 30))
     raw_seed = body.get("seed")
     seed = int(raw_seed) if str(raw_seed or "").strip().isdigit() else random.randint(0, 2**31 - 1)
+    ship_skeleton = str(body.get("ship_skeleton") or "").strip()
+    if ship_skeleton and ship_skeleton not in SKELETONS:
+        raise ValueError(f"Unknown ship skeleton: {ship_skeleton}")
+    init_image = render_skeleton(ship_skeleton, w, h, hull_tone_for(prompt)) if ship_skeleton else None
+    if init_image is not None:
+        # img2img only denoises strength x steps, so short turbo runs lose their detail pass
+        steps = max(steps, 8)
 
     item_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{seed}"
     filename = f"{item_id}.png"
@@ -2153,18 +2163,16 @@ def generate_2d_image(body: dict) -> dict:
     with GPU_LOCK:
         t0 = time.time()
         if check_sd_server():
-            req = json.dumps(
-                {
-                    "prompt": effective_prompt,
-                    "width": w,
-                    "height": h,
-                    "steps": steps,
-                    "cfg_scale": 1.0,
-                    "seed": seed,
-                }
-            ).encode()
+            payload = {"prompt": effective_prompt, "width": w, "height": h, "steps": steps, "cfg_scale": 1.0, "seed": seed}
+            endpoint = "txt2img"
+            if init_image is not None:
+                buf = io.BytesIO()
+                init_image.save(buf, format="PNG")
+                payload.update(init_images=[base64.b64encode(buf.getvalue()).decode()], denoising_strength=SKELETON_STRENGTH)
+                endpoint = "img2img"
+            req = json.dumps(payload).encode()
             with urllib.request.urlopen(
-                urllib.request.Request(f"{SD_URL}/sdapi/v1/txt2img", req, {"content-type": "application/json"}),
+                urllib.request.Request(f"{SD_URL}/sdapi/v1/{endpoint}", req, {"content-type": "application/json"}),
                 timeout=900,
             ) as res:
                 png_bytes = base64.b64decode(json.loads(res.read())["images"][0])
@@ -2172,6 +2180,12 @@ def generate_2d_image(body: dict) -> dict:
             engine_name = "sd.cpp (int8_convrot)"
         else:
             pipe = get_zimage_pipeline()
+            extra = {}
+            if init_image is not None:
+                from diffusers import ZImageImg2ImgPipeline
+
+                pipe = ZImageImg2ImgPipeline(**pipe.components)
+                extra = {"image": init_image, "strength": SKELETON_STRENGTH}
             image = pipe(
                 prompt=effective_prompt,
                 height=h,
@@ -2179,6 +2193,7 @@ def generate_2d_image(body: dict) -> dict:
                 num_inference_steps=max(2, steps + 1),
                 guidance_scale=0.0,
                 generator=torch.Generator(device="cpu").manual_seed(seed),
+                **extra,
             ).images[0]
             image.save(out_path)
             engine_name = "Z-Image-Turbo (qint8 MPS)"
@@ -2191,13 +2206,14 @@ def generate_2d_image(body: dict) -> dict:
 
     meta = {
         "id": item_id,
-        "mode": "txt2img",
+        "mode": "img2img" if ship_skeleton else "txt2img",
         "name": filename,
         "url": f"/outputs/{filename}",
         "image_url": f"/outputs/{filename}",
         "matid_url": f"/outputs/{matid_name}",
         **pbr_urls,
         "material_regions": material_regions,
+        "ship_skeleton": ship_skeleton or None,
         "prompt": prompt,
         "width": w,
         "height": h,
@@ -2473,6 +2489,7 @@ def generate_text_to_3d(body: dict) -> dict:
             "seed": body.get("seed"),
             "anatomy_guard": body.get("anatomy_guard", True),
             "material_regions": material_regions,
+            "ship_skeleton": body.get("ship_skeleton"),
         }
     )
 
