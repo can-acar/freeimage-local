@@ -94,6 +94,34 @@ class OgameExportTest(unittest.TestCase):
         self.assertLess(wing_end_z, 0.0)
         geom = next(iter(out.geometry.values()))
         self.assertIsNotNone(geom.visual.material.baseColorTexture)
+        raw = (models_dir / "cruiser.glb").read_bytes()
+        tree = json.loads(raw[20 : 20 + int.from_bytes(raw[12:16], "little")])
+        self.assertEqual({img["mimeType"] for img in tree["images"]}, {"image/webp"})
+
+
+    def test_export_drops_small_floating_pieces_but_keeps_uv_seams(self):
+        import numpy as np
+        import trimesh
+
+        hull = trimesh.creation.icosphere(subdivisions=3)
+        hull.apply_scale([2.0, 0.5, 0.5])
+        debris = trimesh.creation.box(extents=[0.05, 0.05, 0.05])
+        debris.apply_translation([0.0, 2.0, 0.0])
+        ship = trimesh.util.concatenate([hull, debris])
+        ship.unmerge_vertices()
+        ship.visual = trimesh.visual.TextureVisuals(
+            uv=np.random.default_rng(0).random((len(ship.vertices), 2)),
+            image=Image.new("RGB", (8, 8), (200, 40, 40)),
+        )
+        ship.export(OUT_DIR / "debris.glb")
+
+        models_dir = Path(tempfile.mkdtemp(prefix="fi-test-models-"))
+        serve.OGAME_MODELS_DIR = str(models_dir)
+        serve.export_to_ogame({"glb_name": "debris.glb", "ship_type": "cruiser"})
+
+        out = trimesh.load(models_dir / "cruiser.glb", force="scene").to_geometry()
+        self.assertEqual(len(out.faces), len(hull.faces))
+        self.assertLess(float(np.abs(out.vertices[:, 1]).max()), 1.0)
 
 
 class ShipPlatingTest(unittest.TestCase):

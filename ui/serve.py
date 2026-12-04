@@ -2500,6 +2500,20 @@ def orient_ship_nose_to_pos_z(scene: trimesh.Scene) -> None:
     scene.apply_transform(rot)
 
 
+def drop_floating_debris(scene: trimesh.Scene, min_share: float = 0.01) -> None:
+    for geom in scene.geometry.values():
+        if not isinstance(geom, trimesh.Trimesh) or len(geom.faces) == 0:
+            continue
+        _, welded_index = np.unique(np.round(geom.vertices, 6), axis=0, return_inverse=True)
+        welded_faces = welded_index.reshape(-1)[geom.faces]
+        adjacency = trimesh.graph.face_adjacency(faces=welded_faces)
+        labels = trimesh.graph.connected_component_labels(adjacency, node_count=len(welded_faces))
+        keep = np.bincount(labels)[labels] >= min_share * len(welded_faces)
+        if not keep.all():
+            geom.update_faces(keep)
+            geom.remove_unreferenced_vertices()
+
+
 def export_to_ogame(body: dict) -> dict:
     glb_name = str(body.get("glb_name", "")).strip()
     ship_type = str(body.get("ship_type", "")).strip()
@@ -2513,8 +2527,9 @@ def export_to_ogame(body: dict) -> dict:
     models_dir.mkdir(parents=True, exist_ok=True)
     target_path = models_dir / f"{ship_type}.glb"
     scene = trimesh.load(OUT / glb_name, force="scene")
+    drop_floating_debris(scene)
     orient_ship_nose_to_pos_z(scene)
-    scene.export(str(target_path), file_type="glb")
+    scene.export(str(target_path), file_type="glb", extension_webp=True)
     return {"success": True, "shipType": ship_type, "targetPath": str(target_path)}
 
 
