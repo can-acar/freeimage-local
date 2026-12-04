@@ -100,6 +100,69 @@ class OgameExportTest(unittest.TestCase):
         self.assertEqual({img["mimeType"] for img in tree["images"]}, {"image/webp"})
 
 
+    def test_export_keeps_fuselage_as_long_axis_when_wingspan_is_longer(self):
+        import numpy as np
+        import trimesh
+
+        fuselage = trimesh.creation.box(extents=[3.4, 0.3, 0.4])
+        wings = trimesh.creation.box(extents=[0.8, 0.05, 3.6])
+        wings.apply_translation([1.0, 0.0, 0.0])
+        ship = trimesh.util.concatenate([fuselage, wings])
+        ship.visual = trimesh.visual.TextureVisuals(
+            uv=np.random.default_rng(0).random((len(ship.vertices), 2)),
+            image=Image.new("RGB", (8, 8), (200, 40, 40)),
+        )
+        ship.export(OUT_DIR / "fighter.glb")
+
+        models_dir = Path(tempfile.mkdtemp(prefix="fi-test-models-"))
+        with mock.patch.object(serve, "OGAME_MODELS_DIR", str(models_dir)):
+            serve.export_to_ogame({"glb_name": "fighter.glb", "ship_type": "lightFighter"})
+
+        verts = trimesh.load(models_dir / "lightFighter.glb", force="scene").to_geometry().vertices
+        wide = np.abs(verts[:, 0]) > 1.0
+        self.assertGreater(float(np.ptp(verts[~wide][:, 2])), 3.0)
+        self.assertLess(float(verts[wide][:, 2].mean()), 0.0)
+
+    def test_engine_anchors_skip_thin_fins_that_reach_past_the_nozzles(self):
+        import numpy as np
+        import trimesh
+
+        hull = trimesh.creation.box(extents=[0.9, 0.5, 4.0])
+        parts = [hull]
+        for x in (-0.3, 0.3):
+            nozzle = trimesh.creation.cylinder(radius=0.18, height=0.4, sections=64)
+            nozzle.apply_translation([x, 0.0, -2.2])
+            fin = trimesh.creation.box(extents=[0.02, 0.6, 1.0])
+            fin.apply_translation([x * 2.0, 0.45, -2.3])
+            parts += [nozzle, fin]
+        scene = trimesh.Scene(trimesh.util.concatenate(parts))
+        serve.add_engine_anchors(scene)
+        engines = sorted(scene.graph[n][0][:3, 3].tolist() for n in scene.graph.nodes if str(n).startswith("engine_"))
+        self.assertEqual(len(engines), 2)
+        for (x, y, z), want_x in zip(engines, (-0.3, 0.3)):
+            self.assertAlmostEqual(x, want_x, delta=0.05)
+            self.assertAlmostEqual(z, -2.4, delta=0.05)
+
+    def test_engine_anchors_ignore_a_lone_rear_spike(self):
+        import numpy as np
+        import trimesh
+
+        hull = trimesh.creation.box(extents=[0.9, 0.5, 4.0])
+        spike = trimesh.Trimesh(vertices=[[-0.1, -0.1, -2.6], [0.1, -0.1, -2.6], [0.0, 0.1, -2.6]], faces=[[0, 2, 1]])
+        scene = trimesh.Scene(trimesh.util.concatenate([hull, spike]))
+        serve.add_engine_anchors(scene)
+        self.assertFalse(any(str(n).startswith("engine_") for n in scene.graph.nodes))
+
+    def test_long_axis_keeps_extent_rule_when_the_footprint_is_clearly_long(self):
+        import numpy as np
+        import trimesh
+
+        body = trimesh.creation.box(extents=[0.4, 0.4, 4.0])
+        pylon = trimesh.creation.box(extents=[2.0, 0.2, 0.3])
+        pylon.apply_translation([1.0, 0.0, 0.0])
+        verts = np.asarray(trimesh.util.concatenate([body, pylon]).vertices)
+        self.assertEqual(serve.ship_long_axis(verts), 2)
+
     def test_export_drops_small_floating_pieces_but_keeps_uv_seams(self):
         import numpy as np
         import trimesh

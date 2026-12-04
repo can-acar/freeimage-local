@@ -702,6 +702,21 @@ def ship_tail_sign(pts: np.ndarray, long_axis: int) -> float:
     return 1.0 if spread(pts[:, long_axis] > hi - band) > spread(pts[:, long_axis] < lo + band) else -1.0
 
 
+def ship_long_axis(verts: np.ndarray) -> int:
+    # a wingspan can outgrow the fuselage, so near-square footprints pick the fuselage as the horizontal axis the ship is not mirrored across
+    # shortcut: one-sided pylons break that mirror test, so it only runs when x and z extents are within 10%
+    ext = verts.max(axis=0) - verts.min(axis=0)
+    by_extent = 0 if ext[0] > ext[2] else 2
+    if min(ext[0], ext[2]) < 0.9 * max(ext[0], ext[2]):
+        return by_extent
+    pts = verts[:: max(1, len(verts) // 6000)] - (verts.max(axis=0) + verts.min(axis=0)) / 2
+    tree = cKDTree(pts)
+    across_x, across_z = (float(tree.query(pts * flip)[0].mean()) for flip in ([-1.0, 1.0, 1.0], [1.0, 1.0, -1.0]))
+    if abs(across_x - across_z) <= 0.5 * min(across_x, across_z):
+        return by_extent
+    return 2 if across_x < across_z else 0
+
+
 PLATING_DIR = HERE / "plating"
 PLATING_REGIONS = ("hull", "wing", "tail")
 PLATING_RELIEF = 0.5
@@ -2520,8 +2535,7 @@ def orient_ship_nose_to_pos_z(scene: trimesh.Scene) -> None:
     verts = np.asarray(scene.to_geometry().vertices, dtype=np.float64)
     if len(verts) < 8:
         return
-    ext = verts.max(axis=0) - verts.min(axis=0)
-    yaw = -np.pi / 2 if ext[0] > ext[2] else 0.0
+    yaw = -np.pi / 2 if ship_long_axis(verts) == 0 else 0.0
     rot = trimesh.transformations.rotation_matrix(yaw, [0, 1, 0])
     pts = trimesh.transform_points(verts, rot)
     if ship_tail_sign(pts, 2) > 0:
@@ -2612,6 +2626,26 @@ def ship_parts_for_glb(mesh: trimesh.Trimesh) -> trimesh.Trimesh | trimesh.Scene
     return scene
 
 
+def faces_in_thick_rear_parts(mesh: trimesh.Trimesh, rear: np.ndarray, lo: np.ndarray, width: float, res: int = 160) -> np.ndarray:
+    # fins and trailing edges can reach further back than the nozzles; a morphological opening of the rear view drops them
+    # shortcut: only thin parts sticking out past the hull's rear outline are dropped, thin parts in front of the hull survive
+    from scipy import ndimage
+
+    cell = width / res
+    pts, _ = trimesh.sample.sample_surface(mesh.submesh([np.flatnonzero(rear)], append=True), 40000, seed=0)
+    ij = np.floor((pts[:, :2] - lo[:2]) / cell).astype(int) + 1
+    occupied = np.zeros(tuple(ij.max(axis=0) + 2), dtype=bool)
+    occupied[ij[:, 0], ij[:, 1]] = True
+    r_px = max(2, int(round(0.02 * res)))
+    yy, xx = np.mgrid[-r_px : r_px + 1, -r_px : r_px + 1]
+    thick = ndimage.binary_opening(ndimage.binary_closing(occupied), structure=xx**2 + yy**2 <= r_px**2)
+    cells = np.floor((mesh.triangles_center[:, :2] - lo[:2]) / cell).astype(int) + 1
+    inside = (cells >= 0).all(axis=1) & (cells < np.array(thick.shape)).all(axis=1)
+    keep = np.zeros(len(mesh.faces), dtype=bool)
+    keep[inside] = thick[cells[inside, 0], cells[inside, 1]]
+    return keep
+
+
 def add_engine_anchors(scene: trimesh.Scene, max_engines: int = 4) -> None:
     from scipy.cluster.hierarchy import fcluster, linkage
 
@@ -2623,7 +2657,13 @@ def add_engine_anchors(scene: trimesh.Scene, max_engines: int = 4) -> None:
     if min(hi[0] - lo[0], hi[1] - lo[1]) > 0.85 * length:
         return
     centroids, normals, areas = mesh.triangles_center, mesh.face_normals, mesh.area_faces
-    tail = (centroids[:, 2] < lo[2] + 0.03 * length) & (normals[:, 2] < -0.3)
+    rear = (centroids[:, 2] < lo[2] + 0.25 * length) & (normals[:, 2] < -0.3)
+    if int(rear.sum()) < 3:
+        return
+    rear &= faces_in_thick_rear_parts(mesh, rear, lo, width)
+    if int(rear.sum()) < 3:
+        return
+    tail = rear & (centroids[:, 2] < centroids[rear][:, 2].min() + 0.03 * length)
     if int(tail.sum()) < 3:
         return
     largest = np.flatnonzero(tail)[np.argsort(areas[tail])[::-1][:2000]]
@@ -2639,6 +2679,8 @@ def add_engine_anchors(scene: trimesh.Scene, max_engines: int = 4) -> None:
         radius = float(np.sqrt(totals[c] / np.pi))
         if all(np.linalg.norm(xy - f[0]) > f[1] for f in found):
             found.append((xy, radius, float(z[sel].min())))
+    # shortcut: drops wing-tip rails but also boosters under 0.6x the main nozzle radius; revisit for main-plus-booster designs
+    found = [f for f in found if f[1] >= 0.6 * found[0][1]] if found else []
     mirrored = [f for f in found if abs(f[0][0]) < 0.1 * width or any(abs(f[0][0] + g[0][0]) < 0.1 * width for g in found if g is not f)]
     for i, (xy, radius, z_min) in enumerate(mirrored[:max_engines]):
         matrix = trimesh.transformations.translation_matrix([xy[0], xy[1], z_min])
