@@ -143,6 +143,35 @@ class OgameExportTest(unittest.TestCase):
             self.assertAlmostEqual(x, want_x, delta=0.05)
             self.assertAlmostEqual(z, -2.4, delta=0.05)
 
+    def test_studio_anchors_sit_on_the_unrotated_tail_and_survive_ogame_export(self):
+        import numpy as np
+        import trimesh
+
+        hull = trimesh.creation.box(extents=[4.0, 0.5, 0.9])
+        parts = [hull]
+        for z in (-0.3, 0.3):
+            nozzle = trimesh.creation.cylinder(radius=0.18, height=0.4, sections=64, transform=trimesh.transformations.rotation_matrix(np.pi / 2, [0, 1, 0]))
+            nozzle.apply_translation([2.2, 0.0, z])
+            parts.append(nozzle)
+        scene = trimesh.Scene(trimesh.util.concatenate(parts))
+        serve.add_studio_engine_anchors(scene)
+        engines = [n for n in scene.graph.nodes if str(n).startswith("engine_")]
+        self.assertEqual(len(engines), 2)
+        for n in engines:
+            matrix = scene.graph[n][0]
+            self.assertAlmostEqual(matrix[0, 3], 2.4, delta=0.05)
+            flame = matrix[:3, :3] @ np.array([0.0, 0.0, -1.0])
+            self.assertGreater(flame[0] / np.linalg.norm(flame), 0.99)
+
+        scene.export(OUT_DIR / "studio_engines.glb")
+        models_dir = Path(tempfile.mkdtemp(prefix="fi-test-models-"))
+        with mock.patch.object(serve, "OGAME_MODELS_DIR", str(models_dir)):
+            serve.export_to_ogame({"glb_name": "studio_engines.glb", "ship_type": "cruiser"})
+        out = trimesh.load(models_dir / "cruiser.glb", force="scene")
+        tails = [out.graph[n][0][2, 3] for n in out.graph.nodes if str(n).startswith("engine_")]
+        self.assertEqual(len(tails), 2)
+        self.assertTrue(all(abs(z + 2.4) < 0.05 for z in tails))
+
     def test_engine_anchors_ignore_a_lone_rear_spike(self):
         import numpy as np
         import trimesh

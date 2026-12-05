@@ -2577,7 +2577,13 @@ def generate_3d_mesh(body: dict) -> dict:
             spin_status = out_mesh.metadata.pop("spin_status", None)
             texture_stats = out_mesh.metadata.pop("texture_stats", None)
             out_mesh.metadata["cockpit_wall"] = cockpit_wall_for(source_image_url)
-            ship_parts_for_glb(out_mesh).export(str(OUT / glb_name), file_type="glb")
+            parts = ship_parts_for_glb(out_mesh)
+            parts = parts if isinstance(parts, trimesh.Scene) else trimesh.Scene(parts)
+            try:
+                add_studio_engine_anchors(parts)
+            except Exception as exc:
+                print(f"Engine anchors skipped: {exc}")
+            parts.export(str(OUT / glb_name), file_type="glb")
             out_mesh.export(str(OUT / obj_name), file_type="obj")
             secs = round(time.time() - t0, 2)
         finally:
@@ -2663,18 +2669,19 @@ def generate_text_to_3d(body: dict) -> dict:
     return mesh_meta
 
 
-def orient_ship_nose_to_pos_z(scene: trimesh.Scene) -> None:
+def orient_ship_nose_to_pos_z(scene: trimesh.Scene) -> np.ndarray | None:
     # the game's ships fly along +Z with Y up; the wider end of the long axis is treated as the engine side
     # shortcut: boxy hulls with equal-width ends can come out reversed, add a manual flip if that shows up
     verts = np.asarray(scene.to_geometry().vertices, dtype=np.float64)
     if len(verts) < 8:
-        return
+        return None
     yaw = -np.pi / 2 if ship_long_axis(verts) == 0 else 0.0
     rot = trimesh.transformations.rotation_matrix(yaw, [0, 1, 0])
     pts = trimesh.transform_points(verts, rot)
     if ship_tail_sign(pts, 2) > 0:
         rot = trimesh.transformations.rotation_matrix(np.pi, [0, 1, 0]) @ rot
     scene.apply_transform(rot)
+    return rot
 
 
 def ring_attachments(centroids: np.ndarray, normals: np.ndarray, ring: np.ndarray, center: np.ndarray, axis: np.ndarray, pad: float) -> np.ndarray:
@@ -3038,6 +3045,19 @@ def add_engine_anchors(scene: trimesh.Scene, max_engines: int = 4) -> None:
         scene.graph.update(frame_from=scene.graph.base_frame, frame_to=f"engine_{i}", matrix=matrix @ np.diag([radius, radius, radius, 1.0]))
 
 
+def add_studio_engine_anchors(scene: trimesh.Scene) -> None:
+    probe = scene.copy()
+    drop_floating_debris(probe)
+    rot = orient_ship_nose_to_pos_z(probe)
+    if rot is None:
+        return
+    add_engine_anchors(probe)
+    back = np.linalg.inv(rot)
+    for node in probe.graph.nodes:
+        if str(node).startswith("engine_"):
+            scene.graph.update(frame_from=scene.graph.base_frame, frame_to=node, matrix=back @ probe.graph[node][0])
+
+
 def drop_floating_debris(scene: trimesh.Scene, min_share: float = 0.01) -> None:
     # shortcut: split ships are skipped, since pods joined to the hull only through the spin part or around a glass hole would look like debris
     if "spin" in scene.geometry or "glass" in scene.geometry:
@@ -3069,7 +3089,8 @@ def export_to_ogame(body: dict) -> dict:
     scene = trimesh.load(OUT / glb_name, force="scene")
     drop_floating_debris(scene)
     orient_ship_nose_to_pos_z(scene)
-    add_engine_anchors(scene)
+    if not any(str(n).startswith("engine_") for n in scene.graph.nodes):
+        add_engine_anchors(scene)
     scene.export(str(target_path), file_type="glb", extension_webp=True)
     return {"success": True, "shipType": ship_type, "targetPath": str(target_path)}
 

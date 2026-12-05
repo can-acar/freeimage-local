@@ -1534,7 +1534,7 @@
 
     function applyMaterialToModel() {
       modelGroup.traverse((child) => {
-        if (child.isMesh) {
+        if (child.isMesh && !child.userData.keepMaterial) {
           if (child.material && child.material.dispose) child.material.dispose();
           child.material = createMaterialForMesh(child);
         }
@@ -1546,10 +1546,8 @@
         const obj = modelGroup.children[0];
         modelGroup.remove(obj);
         obj.traverse((c) => {
-          if (c.isMesh) {
-            c.geometry?.dispose();
-            c.material?.dispose();
-          }
+          if (c.isMesh) c.geometry?.dispose();
+          if (c.isMesh || c.isSprite) c.material?.dispose();
         });
       }
     }
@@ -1603,6 +1601,10 @@
         (gltf) => {
           const root = gltf.scene;
           root.traverse((child) => {
+            if (child.isMesh && /^(glass|cockpit)/.test(child.name || child.parent?.name || '')) {
+              child.userData.keepMaterial = true;
+              return;
+            }
             if (child.isMesh && child.geometry) {
               const embeddedMap = child.material?.map || null;
               if (embeddedMap) {
@@ -1649,18 +1651,19 @@
           modelGroup.add(root);
           applyMaterialToModel();
           fitCameraToModel();
+          shipRig = rigShip(root);
 
           if (fallbackTextureUrl) {
             let missingMap = false;
             root.traverse((c) => {
-              if (c.isMesh && !c.userData.bakedMap) missingMap = true;
+              if (c.isMesh && !c.userData.bakedMap && !c.userData.keepMaterial) missingMap = true;
             });
             if (missingMap) {
               textureLoader.load(fallbackTextureUrl, (tex) => {
                 tex.colorSpace = THREE.SRGBColorSpace;
                 tex.flipY = false;
                 root.traverse((c) => {
-                  if (c.isMesh && !c.userData.bakedMap) c.userData.bakedMap = tex;
+                  if (c.isMesh && !c.userData.bakedMap && !c.userData.keepMaterial) c.userData.bakedMap = tex;
                 });
                 applyMaterialToModel();
               });
@@ -1687,8 +1690,100 @@
       );
     }
 
+    let shipRig = null;
+    const shipClock = new THREE.Clock();
+    let engineGlowTexture = null;
+    let engineFlameFade = null;
+    let engineFlameGeometry = null;
+
+    function gradientTexture(w, h, paint) {
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = paint(ctx);
+      ctx.fillRect(0, 0, w, h);
+      return new THREE.CanvasTexture(canvas);
+    }
+
+    function engineFlameParts() {
+      if (!engineFlameGeometry) {
+        engineFlameGeometry = new THREE.ConeGeometry(0.7, 2.4, 20, 1, true);
+        engineFlameGeometry.rotateX(-Math.PI / 2);
+        engineFlameGeometry.translate(0, 0, -1.2);
+        engineFlameFade = gradientTexture(4, 64, (ctx) => {
+          const g = ctx.createLinearGradient(0, 0, 0, 64);
+          g.addColorStop(0, '#000');
+          g.addColorStop(1, '#fff');
+          return g;
+        });
+        engineGlowTexture = gradientTexture(64, 64, (ctx) => {
+          const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+          g.addColorStop(0, 'rgba(255,255,255,1)');
+          g.addColorStop(0.35, 'rgba(255,255,255,0.55)');
+          g.addColorStop(1, 'rgba(255,255,255,0)');
+          return g;
+        });
+      }
+      return { geometry: engineFlameGeometry, fade: engineFlameFade, glow: engineGlowTexture };
+    }
+
+    function rigShip(root) {
+      const spin = root.getObjectByName('spin');
+      const engines = [];
+      root.traverse((o) => {
+        if (/^engine_\d+$/.test(o.name)) engines.push(o);
+      });
+      const parts = engines.length ? engineFlameParts() : null;
+      const flames = engines.map((engine) => {
+        const flame = new THREE.Mesh(parts.geometry, new THREE.MeshBasicMaterial({
+          color: 0x66ccff,
+          alphaMap: parts.fade,
+          transparent: true,
+          opacity: 0.6,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        }));
+        flame.userData.keepMaterial = true;
+        const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: parts.glow,
+          color: 0x66ccff,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        }));
+        glow.scale.setScalar(2.6);
+        engine.add(flame, glow);
+        return { flame, glow };
+      });
+      return { root, spin, spinBase: spin?.quaternion.clone(), flames };
+    }
+
+    const spinTurn = new THREE.Quaternion();
+    const spinAxis = new THREE.Vector3(0, 0, 1);
+
+    function animateShip(t) {
+      if (!shipRig || !shipRig.root.parent) return;
+      if (shipRig.spin) {
+        shipRig.spin.quaternion.copy(shipRig.spinBase).multiply(spinTurn.setFromAxisAngle(spinAxis, t * 0.4));
+      }
+      shipRig.flames.forEach(({ flame, glow }, i) => {
+        const flicker = 0.85 + 0.15 * Math.sin(t * 23 + i * 1.7) + 0.06 * Math.sin(t * 61 + i);
+        flame.scale.set(1, 1, flicker);
+        flame.material.opacity = 0.45 + 0.2 * flicker;
+        glow.scale.setScalar(2.4 + 0.4 * flicker);
+      });
+      const pulse = 1 + 0.35 * Math.sin(t * 2.2);
+      shipRig.root.traverse((o) => {
+        if (!o.isMesh || !(o.material?.emissiveMap || /^cockpit_screens/.test(o.name))) return;
+        o.material.userData.baseEmissive ??= o.material.emissiveIntensity;
+        o.material.emissiveIntensity = o.material.userData.baseEmissive * pulse;
+      });
+    }
+
     function animate() {
       requestAnimationFrame(animate);
+      animateShip(shipClock.getElapsedTime());
       controls.autoRotate = state.autoRotate;
       controls.update();
       renderer.render(scene, camera);
