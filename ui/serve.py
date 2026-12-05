@@ -26,7 +26,7 @@ from PIL import Image, ImageOps
 from scipy.ndimage import binary_closing, binary_dilation, binary_erosion, binary_opening, binary_fill_holes, distance_transform_edt, gaussian_filter, label, map_coordinates, maximum_filter, sobel
 from scipy.spatial import cKDTree
 
-from ship_skeletons import SKELETONS, hull_tone_for, render_skeleton
+from ship_skeletons import SKELETONS, hull_tone_for, render_skeleton, skeleton_spin_mask
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -1486,7 +1486,7 @@ def bake_sf3d_triplane_onto_mesh(
 
         albedo_padded_np = convert_data(uv_padding(mat_out["albedo"])).astype(np.float32)
         glass_soft = glass_texel_mask(matid_uv_np)
-        albedo_img = Image.fromarray(float32_to_uint8_np(darken_behind_glass(albedo_padded_np, glass_soft))).convert("RGB")
+        albedo_img = Image.fromarray(float32_to_uint8_np(albedo_padded_np)).convert("RGB")
         metallic = metallic_val
         roughness = roughness_val
 
@@ -1625,7 +1625,7 @@ def bake_sf3d_triplane_onto_mesh(
         out_mesh.metadata["spin_part"] = spin_part(verts_gltf, faces_unwelded, seed)
         out_mesh.metadata["spin_status"] = "rejected" if out_mesh.metadata["spin_part"] is None else "split"
     if glass_soft is not None:
-        out_mesh.metadata["glass_part"] = glass_part(uvs_np, faces_unwelded, glass_soft)
+        out_mesh.metadata["glass_part"] = glass_part(uvs_np, faces_unwelded, glass_soft, verts_gltf)
     return out_mesh, albedo_img
 
 
@@ -2072,10 +2072,14 @@ MATID_PALETTE = np.array(
 )
 SPIN_MATID = 6
 GLASS_MATID = 2
-GLASS_INTERIOR_TINT = np.array([0.02, 0.05, 0.10], dtype=np.float32)
-GLASS_SHELL_TINT = (0.75, 0.88, 1.0)
-GLASS_SHELL_ALPHA = 0.35
-GLASS_SHELL_OFFSET = 0.006
+GLASS_COLOR = [184, 219, 255, 38]
+COCKPIT_WALL_PROMPT = (
+    "interior wall texture filling the entire frame edge to edge, inside a sci-fi spaceship cockpit, rear bulkhead wall seen "
+    "straight on, closed sliding entrance door with glowing frame in the centre, glowing blue control panels with switches and "
+    "small screens on both sides of the door, dark grey riveted metal wall panels, symmetric, flat orthographic front view, "
+    "even soft lighting, no background, no people, no seats"
+)
+GLASS_BULKHEAD_COLOR = [14, 18, 26, 255]
 SKELETON_STRENGTH = 0.7
 
 REGION_PROMPT_PHRASES = {
@@ -2178,6 +2182,16 @@ def generate_material_id_map(pil_image: Image.Image) -> Image.Image:
     return Image.fromarray(out_rgba, mode="RGBA")
 
 
+def mark_skeleton_spin(matid_img: Image.Image, spin_mask: np.ndarray) -> Image.Image:
+    # img2img keeps the skeleton's layout but drifts a little, so only the eroded core of the spinning part is marked as a seed
+    arr = np.asarray(matid_img.convert("RGBA")).copy()
+    if spin_mask.shape != arr.shape[:2]:
+        spin_mask = np.asarray(Image.fromarray(spin_mask).resize((arr.shape[1], arr.shape[0]), Image.Resampling.NEAREST))
+    core = binary_erosion(spin_mask, iterations=max(1, spin_mask.shape[1] // 128)) & (arr[:, :, 3] > 64)
+    arr[core, :3] = MATID_PALETTE[SPIN_MATID]
+    return Image.fromarray(arr, mode="RGBA")
+
+
 def decode_material_id_image(matid_img: Image.Image) -> np.ndarray:
     arr = np.asarray(matid_img.convert("RGBA"), dtype=np.int32)
     fg = arr[:, :, 3] > 64
@@ -2244,6 +2258,51 @@ def enforce_vehicle_anatomy_prompt(prompt: str, enabled: bool = True) -> str:
     return f"{prompt}{suffix}"[:2000]
 
 
+def render_2d(prompt: str, w: int, h: int, steps: int, seed: int, init_image: Image.Image | None) -> tuple[Image.Image, str]:
+    if check_sd_server():
+        payload = {"prompt": prompt, "width": w, "height": h, "steps": steps, "cfg_scale": 1.0, "seed": seed}
+        endpoint = "txt2img"
+        if init_image is not None:
+            buf = io.BytesIO()
+            init_image.save(buf, format="PNG")
+            payload.update(init_images=[base64.b64encode(buf.getvalue()).decode()], denoising_strength=SKELETON_STRENGTH)
+            endpoint = "img2img"
+        req = json.dumps(payload).encode()
+        with urllib.request.urlopen(
+            urllib.request.Request(f"{SD_URL}/sdapi/v1/{endpoint}", req, {"content-type": "application/json"}),
+            timeout=900,
+        ) as res:
+            png_bytes = base64.b64decode(json.loads(res.read())["images"][0])
+        return Image.open(io.BytesIO(png_bytes)), "sd.cpp (int8_convrot)"
+    pipe = get_zimage_pipeline()
+    extra = {}
+    if init_image is not None:
+        from diffusers import ZImageImg2ImgPipeline
+
+        pipe = ZImageImg2ImgPipeline(**pipe.components)
+        extra = {"image": init_image, "strength": SKELETON_STRENGTH}
+    image = pipe(
+        prompt=prompt,
+        height=h,
+        width=w,
+        num_inference_steps=max(2, steps + 1),
+        guidance_scale=0.0,
+        generator=torch.Generator(device="cpu").manual_seed(seed),
+        **extra,
+    ).images[0]
+    return image, "Z-Image-Turbo (qint8 MPS)"
+
+
+def cockpit_wall_for(source_image_url: str) -> Image.Image | None:
+    if not source_image_url.startswith("/outputs/"):
+        return None
+    wall = OUT / f"{Path(source_image_url[len('/outputs/'):]).stem}.cockpit.png"
+    if not wall.is_file():
+        return None
+    with Image.open(wall) as img:
+        return img.convert("RGB")
+
+
 def generate_2d_image(body: dict) -> dict:
     prompt = str(body.get("prompt", "")).strip()[:2000]
     if not prompt:
@@ -2273,47 +2332,23 @@ def generate_2d_image(body: dict) -> dict:
 
     with GPU_LOCK:
         t0 = time.time()
-        if check_sd_server():
-            payload = {"prompt": effective_prompt, "width": w, "height": h, "steps": steps, "cfg_scale": 1.0, "seed": seed}
-            endpoint = "txt2img"
-            if init_image is not None:
-                buf = io.BytesIO()
-                init_image.save(buf, format="PNG")
-                payload.update(init_images=[base64.b64encode(buf.getvalue()).decode()], denoising_strength=SKELETON_STRENGTH)
-                endpoint = "img2img"
-            req = json.dumps(payload).encode()
-            with urllib.request.urlopen(
-                urllib.request.Request(f"{SD_URL}/sdapi/v1/{endpoint}", req, {"content-type": "application/json"}),
-                timeout=900,
-            ) as res:
-                png_bytes = base64.b64decode(json.loads(res.read())["images"][0])
-            out_path.write_bytes(png_bytes)
-            engine_name = "sd.cpp (int8_convrot)"
-        else:
-            pipe = get_zimage_pipeline()
-            extra = {}
-            if init_image is not None:
-                from diffusers import ZImageImg2ImgPipeline
-
-                pipe = ZImageImg2ImgPipeline(**pipe.components)
-                extra = {"image": init_image, "strength": SKELETON_STRENGTH}
-            image = pipe(
-                prompt=effective_prompt,
-                height=h,
-                width=w,
-                num_inference_steps=max(2, steps + 1),
-                guidance_scale=0.0,
-                generator=torch.Generator(device="cpu").manual_seed(seed),
-                **extra,
-            ).images[0]
-            image.save(out_path)
-            engine_name = "Z-Image-Turbo (qint8 MPS)"
+        image, engine_name = render_2d(effective_prompt, w, h, steps, seed, init_image)
+        image.save(out_path)
         secs = round(time.time() - t0, 2)
 
     with Image.open(out_path) as gen_img:
         matid_img = generate_material_id_map(gen_img)
+        if ship_skeleton:
+            matid_img = mark_skeleton_spin(matid_img, skeleton_spin_mask(ship_skeleton, w, h))
         matid_img.save(OUT / matid_name)
         pbr_urls = save_2d_pbr_maps(item_id, gen_img, matid_img, material_regions=material_regions)
+
+    if (decode_material_id_image(matid_img) == GLASS_MATID).any():
+        with GPU_LOCK:
+            wall, _ = render_2d(COCKPIT_WALL_PROMPT, 512, 512, 6, seed, None)
+        wall.save(OUT / f"{item_id}.cockpit.png")
+        pbr_urls["cockpit_url"] = f"/outputs/{item_id}.cockpit.png"
+        secs = round(time.time() - t0, 2)
 
     meta = {
         "id": item_id,
@@ -2541,6 +2576,7 @@ def generate_3d_mesh(body: dict) -> dict:
             albedo_image.save(OUT / tex_name)
             spin_status = out_mesh.metadata.pop("spin_status", None)
             texture_stats = out_mesh.metadata.pop("texture_stats", None)
+            out_mesh.metadata["cockpit_wall"] = cockpit_wall_for(source_image_url)
             ship_parts_for_glb(out_mesh).export(str(OUT / glb_name), file_type="glb")
             out_mesh.export(str(OUT / obj_name), file_type="obj")
             secs = round(time.time() - t0, 2)
@@ -2641,6 +2677,23 @@ def orient_ship_nose_to_pos_z(scene: trimesh.Scene) -> None:
     scene.apply_transform(rot)
 
 
+def ring_attachments(centroids: np.ndarray, normals: np.ndarray, ring: np.ndarray, center: np.ndarray, axis: np.ndarray, pad: float) -> np.ndarray:
+    # hub and spokes turn with the ring: everything in the ring's slab outside the hull tube it spins around
+    # shortcut: the tube radius is read from radial-facing faces near the ring, a hull that flares right at the ring keeps its flare static
+    # shortcut: fins or wings level with the ring and outside the tube would turn with it
+    rel = centroids - center
+    height = rel @ axis
+    radius = np.linalg.norm(rel - height[:, None] * axis, axis=1)
+    r_lo, r_hi = np.percentile(radius[ring], [5, 95])
+    h_lo, h_hi = height[ring].min() - pad, height[ring].max() + pad
+    radial = np.abs((normals * axis).sum(axis=1)) < 0.5
+    near = (np.abs(height - 0.5 * (h_lo + h_hi)) < r_lo) & (radius < 0.5 * r_lo) & radial & ~ring
+    if not near.any():
+        return np.zeros_like(ring)
+    core = float(np.median(radius[near]))
+    return (height >= h_lo) & (height <= h_hi) & (radius > 1.2 * core + pad) & (radius <= r_hi + pad)
+
+
 def spin_part(vertices: np.ndarray, faces: np.ndarray, seed: np.ndarray, min_seed: int = 12) -> tuple[np.ndarray, np.ndarray] | None:
     # shortcut: the axis is the painted area's flattest direction, right for rings, tori and discs; long drums are rejected
     if int(seed.sum()) < min_seed:
@@ -2691,6 +2744,7 @@ def spin_part(vertices: np.ndarray, faces: np.ndarray, seed: np.ndarray, min_see
         if (grown == mask).all():
             break
         mask = grown
+    mask |= ring_attachments(centroids, normals, mask, center, axis, pad)
     frame = np.eye(4)
     frame[:3, :3] = np.stack([u, v, axis], axis=1)
     frame[:3, 3] = center
@@ -2722,59 +2776,204 @@ def glass_texel_mask(matid_uv: np.ndarray | None) -> np.ndarray | None:
     return np.clip(gaussian_filter(texels.astype(np.float32), 1.5), 0.0, 1.0)
 
 
-def darken_behind_glass(albedo: np.ndarray, soft: np.ndarray | None) -> np.ndarray:
-    if soft is None:
-        return albedo
-    interior = albedo * 0.22 + GLASS_INTERIOR_TINT
-    return albedo * (1.0 - soft[..., None]) + interior * soft[..., None]
+def mirror_glass_faces(triangles: np.ndarray, keep: np.ndarray, max_asymmetry: float = 0.1) -> np.ndarray:
+    # the concept photo only sees one side of a canopy; mirror planes the hull really has copy glass onto the hidden side
+    # shortcut: the nose-tail axis is never mirrored, but a ship symmetric top to bottom (big cargo) also gets a belly window
+    centroids = triangles.mean(axis=1)
+    areas = 0.5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1) + 1e-12
+    mean = (centroids * areas[:, None]).sum(axis=0) / areas.sum()
+    spread, axes = np.linalg.eigh(((centroids - mean) * areas[:, None]).T @ (centroids - mean) / areas.sum())
+    tree = cKDTree(centroids)
+    spacing = float(np.median(tree.query(centroids, k=2)[0][:, 1]))
+    grown = keep.copy()
+    for _ in range(2):
+        for i in (0, 1):
+            reflected = centroids - 2.0 * ((centroids - mean) @ axes[:, i])[:, None] * axes[:, i]
+            dist, match = tree.query(reflected)
+            if np.median(dist) / np.sqrt(max(spread[i], 1e-12)) < max_asymmetry:
+                grown |= grown[match] & (dist < 2.0 * spacing)
+    return grown
 
 
-def glass_part(uvs: np.ndarray, faces: np.ndarray, soft: np.ndarray) -> tuple[np.ndarray, Image.Image] | None:
-    tinted = Image.fromarray(((soft > 0.01) * 255).astype(np.uint8), mode="L")
-    corners = (trimesh.visual.color.uv_to_color(uvs, tinted)[:, 0] > 127)[faces].any(axis=1)
-    keep = corners | (trimesh.visual.color.uv_to_color(uvs[faces].mean(axis=1), tinted)[:, 0] > 127)
+def glass_part(uvs: np.ndarray, faces: np.ndarray, soft: np.ndarray, vertices: np.ndarray) -> np.ndarray | None:
+    glass_texels = Image.fromarray(((soft > 0.5) * 255).astype(np.uint8), mode="L")
+    keep = trimesh.visual.color.uv_to_color(uvs[faces].mean(axis=1), glass_texels)[:, 0] > 127
     if not keep.any():
         return None
-    rgba = np.zeros((*soft.shape, 4), dtype=np.uint8)
-    rgba[..., :3] = np.round(np.array(GLASS_SHELL_TINT) * 255).astype(np.uint8)
-    rgba[..., 3] = np.round(soft * GLASS_SHELL_ALPHA * 255).astype(np.uint8)
-    return keep, Image.fromarray(rgba, mode="RGBA")
+    return mirror_glass_faces(vertices[faces], keep)
 
 
-def glass_shell(mesh: trimesh.Trimesh, keep: np.ndarray, image: Image.Image) -> trimesh.Trimesh:
-    # the shell rides on welded normals so creased hull edges do not tear it open
-    shell = face_subset(mesh, keep)
-    _, welded = np.unique(np.round(shell.vertices, 6), axis=0, return_inverse=True)
-    welded = welded.reshape(-1)
-    summed = np.zeros((welded.max() + 1, 3))
-    np.add.at(summed, welded, shell.vertex_normals)
-    normals = summed[welded] / np.maximum(np.linalg.norm(summed[welded], axis=1, keepdims=True), 1e-9)
-    faces = shell.faces
-    if float(np.sum(normals * (shell.vertices - mesh.centroid), axis=1).mean()) < 0:
-        normals, faces = -normals, faces[:, ::-1]
-    offset = GLASS_SHELL_OFFSET * float(mesh.extents.max())
-    out = trimesh.Trimesh(vertices=shell.vertices + normals * offset, faces=faces, vertex_normals=normals, process=False)
-    material = trimesh.visual.material.PBRMaterial(
-        baseColorTexture=image, metallicFactor=0.0, roughnessFactor=0.03, alphaMode="BLEND", doubleSided=False
+def glass_pane(mesh: trimesh.Trimesh, keep: np.ndarray) -> trimesh.Trimesh:
+    pane = face_subset(mesh, keep)
+    pane.visual = trimesh.visual.TextureVisuals(
+        material=trimesh.visual.material.PBRMaterial(
+            baseColorFactor=GLASS_COLOR, metallicFactor=0.0, roughnessFactor=0.05, alphaMode="BLEND", doubleSided=True
+        )
     )
-    out.visual = trimesh.visual.TextureVisuals(uv=shell.visual.uv, material=material)
+    return pane
+
+
+def glass_bulkhead(mesh: trimesh.Trimesh, keep: np.ndarray, wall: Image.Image | None = None) -> tuple[trimesh.Trimesh | None, list[tuple[np.ndarray, np.ndarray, float, float, np.ndarray]]]:
+    # the hull is a hollow shell, so the hole left by the glass is closed with a flat dark lid fitted to each rim loop
+    # shortcut: a fan only closes star-shaped rims cleanly, a strongly concave canopy outline gets overlapping triangles
+    # shortcut: a rim edge shared with the spin part stays still while the ring turns, so glass touching the ring shows a gap
+    _, welded = np.unique(np.round(mesh.vertices, 6), axis=0, return_inverse=True)
+    welded = welded.reshape(-1)
+    points = np.zeros((welded.max() + 1, 3))
+    points[welded] = mesh.vertices
+    edges = np.sort(welded[mesh.faces][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
+    codes = edges[:, 0] * len(points) + edges[:, 1]
+    in_glass = np.repeat(keep, 3)
+    glass_codes, glass_count = np.unique(codes[in_glass], return_counts=True)
+    rim_codes = glass_codes[(glass_count == 1) & np.isin(glass_codes, codes[~in_glass])]
+    if len(rim_codes) < 3:
+        return None, []
+    directed = welded[mesh.faces][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    rim_edges = directed[in_glass & np.isin(codes, rim_codes)]
+    glass_faces = welded[mesh.faces[keep]]
+    region = trimesh.graph.connected_component_labels(
+        trimesh.graph.face_adjacency(faces=glass_faces), node_count=len(glass_faces)
+    )
+    lids = []
+    long_axis = np.linalg.eigh(np.cov((mesh.vertices - mesh.vertices.mean(axis=0)).T))[1][:, 2]
+    uv = []
+    verts, tris = [], []
+    for loop in trimesh.graph.connected_components(rim_edges, min_len=3):
+        loop_edges = rim_edges[np.isin(rim_edges[:, 0], loop)]
+        own = np.isin(region, np.unique(region[np.isin(glass_faces, loop).any(axis=1)]))
+        glass_points = points[glass_faces[own]].reshape(-1, 3)
+        base = len(verts)
+        rim = {v: base + 1 + i for i, v in enumerate(loop)}
+        flat = {v: base + 1 + len(loop) + i for i, v in enumerate(loop)}
+        rim_points = points[loop]
+        centre = rim_points.mean(axis=0)
+        normal = np.linalg.eigh((rim_points - centre).T @ (rim_points - centre))[1][:, 0]
+        if float(((glass_points - centre) @ normal).mean()) < 0:
+            normal = -normal
+        flat_points = rim_points - ((rim_points - centre) @ normal)[:, None] * normal
+        radius = float(np.median(np.linalg.norm(flat_points - centre, axis=1)))
+        height = (glass_points - centre) @ normal
+        lateral = np.linalg.norm((glass_points - centre) - height[:, None] * normal, axis=1)
+        depth = float(height[lateral < 0.6 * radius].max(initial=0.0))
+        up = lid_up(normal, long_axis)
+        right = np.cross(up, normal)
+        lids.append((centre, normal, radius, depth, up, points[loop_edges]))
+        verts.append(centre)
+        verts.extend(rim_points)
+        verts.extend(flat_points)
+        lid_points = np.vstack([centre, flat_points, flat_points]) - centre
+        uv.extend(0.5 + np.c_[lid_points @ right, lid_points @ up] / (2.1 * max(radius, 1e-9)))
+        for a, b in loop_edges:
+            tris.extend([[flat[a], flat[b], base], [rim[a], rim[b], flat[b]], [rim[a], flat[b], flat[a]]])
+    if not tris:
+        return None, []
+    cap = trimesh.Trimesh(vertices=np.array(verts), faces=np.array(tris), process=False)
+    if wall is None:
+        material = trimesh.visual.material.PBRMaterial(
+            baseColorFactor=GLASS_BULKHEAD_COLOR, metallicFactor=0.0, roughnessFactor=0.9, doubleSided=True
+        )
+    else:
+        material = trimesh.visual.material.PBRMaterial(
+            baseColorTexture=wall, emissiveFactor=[0.06, 0.08, 0.1], metallicFactor=0.2, roughnessFactor=0.6, doubleSided=True,
+        )
+    cap.visual = trimesh.visual.TextureVisuals(uv=np.clip(np.array(uv), 0.0, 1.0), material=material)
+    return cap, lids
+
+
+def close_canopy(mesh: trimesh.Trimesh, pane: np.ndarray, spin: np.ndarray, rounds: int = 2) -> np.ndarray:
+    # highlights painted on the concept glass are classed as hull, leaving opaque islands in the canopy;
+    # a face clearly above a rim's plane whose centre falls inside that rim's outline belongs to the canopy
+    centroids = mesh.triangles_center
+    for _ in range(rounds):
+        _, lids = glass_bulkhead(mesh, pane)
+        grown = pane.copy()
+        for centre, normal, _, depth, up, segments in lids:
+            right = np.cross(up, normal)
+            rel = centroids - centre
+            height = rel @ normal
+            band = np.flatnonzero((height > 0.1 * depth) & (height <= 1.1 * depth) & ~spin & ~grown)
+            ends = segments - centre
+            flat = np.c_[rel[band] @ right, rel[band] @ up]
+            grown[band[inside_outline(flat, np.stack([ends @ right, ends @ up], axis=-1))]] = True
+        if (grown == pane).all():
+            break
+        pane = grown
+    return pane
+
+
+def inside_outline(points: np.ndarray, segments: np.ndarray) -> np.ndarray:
+    (ax, ay), (bx, by) = segments[:, 0].T, segments[:, 1].T
+    px, py = points[:, :1], points[:, 1:]
+    straddles = (ay > py) != (by > py)
+    cross_x = ax + (py - ay) * (bx - ax) / np.where(by == ay, 1e-12, by - ay)
+    return ((straddles & (px < cross_x)).sum(axis=1) % 2) == 1
+
+
+def lid_up(normal: np.ndarray, long_axis: np.ndarray) -> np.ndarray:
+    # shortcut: "up" is the glTF +Y, or the ship's long axis when the lid itself faces up (top canopies)
+    up = np.array([0.0, 1.0, 0.0]) if abs(normal[1]) < 0.8 else long_axis
+    up = up - (up @ normal) * normal
+    return up / max(np.linalg.norm(up), 1e-9)
+
+
+def solid(boxes: list[tuple[tuple, tuple, float]], frame: np.ndarray, unit: float, color: list, emissive: list | None = None) -> trimesh.Trimesh:
+    parts = []
+    for extents, at, tilt in boxes:
+        part = trimesh.creation.box(extents=np.array(extents) * unit)
+        part.apply_transform(trimesh.transformations.rotation_matrix(np.radians(tilt), [1, 0, 0]))
+        part.apply_translation(np.array(at) * unit)
+        parts.append(part)
+    out = trimesh.util.concatenate(parts)
+    out.apply_transform(frame)
+    material = trimesh.visual.material.PBRMaterial(
+        baseColorFactor=color, metallicFactor=0.2, roughnessFactor=0.6, emissiveFactor=emissive, doubleSided=False
+    )
+    out.visual = trimesh.visual.TextureVisuals(uv=np.zeros((len(out.vertices), 2)), material=material)
     return out
+
+
+def cockpit_interior(centre: np.ndarray, normal: np.ndarray, radius: float, depth: float, up: np.ndarray) -> list[tuple[str, trimesh.Trimesh]]:
+    # two seats facing out through the glass and a console with glowing screens, sized to fit between the lid and the glass
+    unit = min(radius, depth / 0.8)
+    if unit <= 1e-6:
+        return []
+    frame = np.eye(4)
+    frame[:3, :3] = np.stack([np.cross(up, normal), up, normal], axis=1)
+    frame[:3, 3] = centre
+    seats = [((0.22, 0.4, 0.05), (side * 0.42, -0.12, 0.1), -12.0) for side in (-1, 1)]
+    seats += [((0.22, 0.05, 0.22), (side * 0.42, -0.32, 0.22), 0.0) for side in (-1, 1)]
+    console = [((0.95, 0.22, 0.16), (0.0, -0.48, 0.58), 0.0)]
+    screens = [((0.36, 0.16, 0.015), (side * 0.22, -0.3, 0.6), -35.0) for side in (-1, 1)]
+    return [
+        ("cockpit", solid(seats + console, frame, unit, [40, 44, 52, 255])),
+        ("cockpit_screens", solid(screens, frame, unit, [10, 30, 40, 255], [0.25, 0.85, 1.0])),
+    ]
 
 
 def ship_parts_for_glb(mesh: trimesh.Trimesh) -> trimesh.Trimesh | trimesh.Scene:
     part = mesh.metadata.pop("spin_part", None)
     glass = mesh.metadata.pop("glass_part", None)
+    wall = mesh.metadata.pop("cockpit_wall", None)
     spins = part is not None and part[0].any() and not part[0].all()
     if not spins and glass is None:
         return mesh
     spin = part[0] if spins else np.zeros(len(mesh.faces), dtype=bool)
+    pane = glass & ~spin if glass is not None else np.zeros(len(mesh.faces), dtype=bool)
+    if pane.any():
+        pane = close_canopy(mesh, pane, spin)
     scene = trimesh.Scene()
-    scene.add_geometry(face_subset(mesh, ~spin), geom_name="hull", node_name="hull")
+    scene.add_geometry(face_subset(mesh, ~spin & ~pane), geom_name="hull", node_name="hull")
     if spins:
         frame = part[1]
         scene.add_geometry(face_subset(mesh, spin, np.linalg.inv(frame)), geom_name="spin", node_name="spin", transform=frame)
-    if glass is not None and (glass[0] & ~spin).any():
-        scene.add_geometry(glass_shell(mesh, glass[0] & ~spin, glass[1]), geom_name="glass", node_name="glass")
+    if pane.any():
+        scene.add_geometry(glass_pane(mesh, pane), geom_name="glass", node_name="glass")
+        bulkhead, lids = glass_bulkhead(mesh, pane, wall)
+        if bulkhead is not None:
+            scene.add_geometry(bulkhead, geom_name="glass_bulkhead", node_name="glass_bulkhead")
+        if lids:
+            for name, part in cockpit_interior(*max(lids, key=lambda lid: lid[2])[:5]):
+                scene.add_geometry(part, geom_name=name, node_name=name)
     return scene
 
 
@@ -2840,8 +3039,8 @@ def add_engine_anchors(scene: trimesh.Scene, max_engines: int = 4) -> None:
 
 
 def drop_floating_debris(scene: trimesh.Scene, min_share: float = 0.01) -> None:
-    # shortcut: split ships are skipped, since pods joined to the hull only through the spin part would look like debris
-    if "spin" in scene.geometry:
+    # shortcut: split ships are skipped, since pods joined to the hull only through the spin part or around a glass hole would look like debris
+    if "spin" in scene.geometry or "glass" in scene.geometry:
         return
     for name, geom in list(scene.geometry.items()):
         if not isinstance(geom, trimesh.Trimesh) or len(geom.faces) == 0:
@@ -2900,6 +3099,7 @@ def delete_output_item(body: dict) -> dict:
         f"{item_id}.normal.png",
         f"{item_id}.orm.png",
         f"{item_id}.emissive.png",
+        f"{item_id}.cockpit.png",
     }
     json_path = OUT / f"{item_id}.json"
     if json_path.is_file():

@@ -223,6 +223,26 @@ class ShipAnimationPartsTest(unittest.TestCase):
         self.assertAlmostEqual(abs(float(frame[:3, 2] @ tilt[:3, 2])), 1.0, places=3)
         np.testing.assert_allclose(frame[:3, 3], tilt[:3, 3], atol=0.05)
 
+    def test_hub_and_spokes_turn_with_the_ring_but_the_hull_tube_does_not(self):
+        import numpy as np
+        import trimesh
+
+        tube = trimesh.creation.cylinder(radius=0.3, height=4.0, sections=24)
+        tube = tube.subdivide_to_size(0.2)
+        ring = trimesh.creation.torus(major_radius=1.25, minor_radius=0.28, major_sections=48, minor_sections=12)
+        hub = trimesh.creation.cylinder(radius=0.7, height=0.2, sections=32)
+        spokes = [trimesh.creation.box(extents=[0.6, 0.1, 0.1]) for _ in range(4)]
+        for i, spoke in enumerate(spokes):
+            spoke.apply_translation([0.95, 0, 0])
+            spoke.apply_transform(trimesh.transformations.rotation_matrix(i * np.pi / 2, [0, 0, 1]))
+        parts = [tube, ring, hub, *spokes]
+        ship = trimesh.util.concatenate(parts)
+        owner = np.concatenate([np.full(len(m.faces), i) for i, m in enumerate(parts)])
+        seed = (owner == 1) & (ship.triangles_center[:, 0] > 0)
+        mask, _ = serve.spin_part(np.asarray(ship.vertices), np.asarray(ship.faces), seed)
+        self.assertTrue(mask[owner >= 1].all())
+        self.assertFalse(mask[owner == 0].any())
+
     def test_fat_torus_is_split_but_long_drum_is_rejected(self):
         import numpy as np
         import trimesh
@@ -295,21 +315,41 @@ class GlassCanopyTest(unittest.TestCase):
         matid[:, int(0.6 * res) :] = serve.GLASS_MATID
         return ship, uvs, matid
 
-    def test_glass_texels_darken_and_select_canopy_faces(self):
+    def glass(self, ship, uvs, matid):
+        import numpy as np
+
+        return serve.glass_part(uvs, np.asarray(ship.faces), serve.glass_texel_mask(matid), np.asarray(ship.vertices))
+
+    def test_glass_texels_select_canopy_faces(self):
         import numpy as np
 
         ship, uvs, matid = self.canopy_ship()
-        soft = serve.glass_texel_mask(matid)
         self.assertIsNone(serve.glass_texel_mask(np.ones_like(matid)))
-        albedo = np.full((*matid.shape, 3), 0.8, dtype=np.float32)
-        dark = serve.darken_behind_glass(albedo, soft)
-        self.assertLess(dark[64, 120].max(), 0.3)
-        np.testing.assert_allclose(dark[64, 20], albedo[64, 20])
-        keep, image = serve.glass_part(uvs, np.asarray(ship.faces), soft)
+        keep = self.glass(ship, uvs, matid)
         x = ship.triangles_center[:, 0]
         self.assertTrue(keep[x > 0.4].all())
         self.assertFalse(keep[x < -0.2].any())
-        self.assertEqual(image.mode, "RGBA")
+
+    def test_glass_seen_on_top_is_mirrored_to_the_hidden_underside_but_not_to_the_tail(self):
+        import numpy as np
+        import trimesh
+
+        ship = trimesh.creation.icosphere(subdivisions=4, radius=1.0)
+        ship.apply_scale([2.0, 1.0, 1.0])
+        ship.unmerge_vertices()
+        uvs = np.clip(np.c_[ship.vertices[:, 0] / 4.0 + 0.5, ship.vertices[:, 1] / 2.0 + 0.5], 0.0, 1.0)
+        ship.visual = trimesh.visual.TextureVisuals(uv=uvs, image=Image.new("RGB", (8, 8), (200, 200, 200)))
+        on_top = ship.triangles_center[:, 1] > 0.15
+        res = 128
+        top_only = np.zeros((res, res), dtype=bool)
+        for tri in uvs[np.asarray(ship.faces)[on_top & (ship.triangles_center[:, 0] > 1.2)]]:
+            px = np.round([tri[:, 0].mean() * (res - 1), (1 - tri[:, 1].mean()) * (res - 1)]).astype(int)
+            top_only[px[1], px[0]] = True
+        soft = np.clip(top_only.astype(np.float32), 0, 1)
+        keep = serve.glass_part(uvs, np.asarray(ship.faces), soft, np.asarray(ship.vertices))
+        x, y = ship.triangles_center[:, 0], ship.triangles_center[:, 1]
+        self.assertGreater(int((keep & (y < -0.3) & (x > 1.5)).sum()), 0)
+        self.assertFalse(keep[x < -1.0].any())
 
     def test_light_blue_canopy_is_glass_but_small_lights_and_cool_shadow_are_not(self):
         import numpy as np
@@ -329,38 +369,111 @@ class GlassCanopyTest(unittest.TestCase):
         self.assertNotEqual(cls[143, 253], serve.GLASS_MATID)
         self.assertNotEqual(cls[245, 270], serve.GLASS_MATID)
 
+    def test_every_lid_of_a_two_window_ship_faces_its_own_window(self):
+        import numpy as np
+        import trimesh
+
+        ship = trimesh.creation.icosphere(subdivisions=4, radius=1.0)
+        ship.unmerge_vertices()
+        y = ship.triangles_center[:, 1]
+        _, lids = serve.glass_bulkhead(ship, np.abs(y) > 0.6)
+        self.assertEqual(len(lids), 2)
+        for centre, normal, _, depth, *_ in lids:
+            self.assertGreater(float(normal @ np.sign(centre)), 0.9)
+            self.assertLess(depth, 0.5)
+
+    def test_opaque_highlight_islands_inside_a_canopy_become_glass(self):
+        import numpy as np
+        import trimesh
+
+        ship = trimesh.creation.icosphere(subdivisions=4, radius=1.0)
+        ship.unmerge_vertices()
+        c = ship.triangles_center
+        canopy = c[:, 1] > 0.5
+        highlight = canopy & (np.linalg.norm(c[:, [0, 2]] - [0.25, 0.0], axis=1) < 0.15)
+        closed = serve.close_canopy(ship, canopy & ~highlight, np.zeros(len(c), dtype=bool))
+        self.assertTrue(closed[highlight].all())
+        self.assertFalse(closed[c[:, 1] < 0.4].any())
+
+    def test_flush_strip_window_on_a_noisy_flat_deck_does_not_grow(self):
+        import numpy as np
+        import trimesh
+
+        deck = trimesh.creation.box(extents=[4.0, 0.2, 2.0]).subdivide_to_size(0.08)
+        deck.unmerge_vertices()
+        rng = np.random.default_rng(3)
+        top = deck.vertices[:, 1] > 0.09
+        deck.vertices[top, 1] += rng.normal(0, 0.003, int(top.sum()))
+        c = deck.triangles_center
+        strip = (c[:, 1] > 0.09) & (np.abs(c[:, 2]) < 0.15) & (np.abs(c[:, 0]) < 1.5)
+        closed = serve.close_canopy(deck, strip, np.zeros(len(c), dtype=bool))
+        np.testing.assert_array_equal(closed, strip)
+
     def test_glass_skips_spinning_faces_and_keeps_three_nodes(self):
         import numpy as np
 
         ship, uvs, matid = self.canopy_ship()
-        keep, image = serve.glass_part(uvs, np.asarray(ship.faces), serve.glass_texel_mask(matid))
+        keep = self.glass(ship, uvs, matid)
         spin = ship.triangles_center[:, 1] > 0.5
         frame = np.eye(4)
         ship.metadata["spin_part"] = (spin, frame)
-        ship.metadata["glass_part"] = (keep, image)
+        ship.metadata["glass_part"] = keep
         scene = serve.ship_parts_for_glb(ship)
-        self.assertEqual(set(scene.geometry), {"hull", "spin", "glass"})
-        self.assertEqual(len(scene.geometry["glass"].faces), int((keep & ~spin).sum()))
+        self.assertEqual(set(scene.geometry), {"hull", "spin", "glass", "glass_bulkhead", "cockpit", "cockpit_screens"})
+        glass_centres = scene.geometry["glass"].triangles_center
+        self.assertGreaterEqual(len(glass_centres), int((keep & ~spin).sum()))
+        self.assertFalse((glass_centres[:, 1] > 0.5 + 1e-6).any())
+        self.assertEqual(len(scene.geometry["glass"].faces) + len(scene.geometry["hull"].faces), int((~spin).sum()))
 
-    def test_glass_node_sits_outside_hull_and_survives_ogame_export(self):
+    def test_glass_pane_replaces_hull_faces_is_sealed_and_survives_ogame_export(self):
         import numpy as np
         import trimesh
 
         ship, uvs, matid = self.canopy_ship()
-        ship.metadata["glass_part"] = serve.glass_part(uvs, np.asarray(ship.faces), serve.glass_texel_mask(matid))
+        keep = self.glass(ship, uvs, matid)
+        ship.metadata["glass_part"] = keep
         scene = serve.ship_parts_for_glb(ship)
-        self.assertEqual(len(scene.geometry["hull"].faces), len(ship.faces))
-        shell = scene.geometry["glass"]
-        self.assertGreater(np.linalg.norm(shell.vertices, axis=1).min(), 1.0 + 0.5 * serve.GLASS_SHELL_OFFSET * 2.0)
-        self.assertEqual(shell.visual.material.alphaMode, "BLEND")
+        self.assertEqual(len(scene.geometry["hull"].faces), int((~keep).sum()))
+        pane = scene.geometry["glass"]
+        self.assertEqual(pane.visual.material.alphaMode, "BLEND")
+        self.assertTrue(pane.visual.material.doubleSided)
+        sealed = trimesh.util.concatenate([scene.geometry["hull"], scene.geometry["glass_bulkhead"]])
+        sealed.merge_vertices(merge_tex=True, merge_norm=True)
+        self.assertTrue(sealed.is_watertight)
+        self.assertTrue(sealed.is_winding_consistent)
+        _, lids = serve.glass_bulkhead(ship, keep)
+        centre, normal, _, depth, *_ = lids[0]
+        for name in ("cockpit", "cockpit_screens"):
+            height = (scene.geometry[name].vertices - centre) @ normal
+            self.assertGreaterEqual(float(height.min()), -1e-6)
+            self.assertLessEqual(float(height.max()), depth)
+        wall = Image.new("RGB", (64, 64), (20, 30, 40))
+        walled, _ = serve.glass_bulkhead(ship, keep, wall)
+        self.assertIs(walled.visual.material.baseColorTexture, wall)
+        np.testing.assert_allclose(walled.visual.uv[0], [0.5, 0.5])
+        self.assertTrue(((walled.visual.uv >= 0) & (walled.visual.uv <= 1)).all())
         scene.export(OUT_DIR / "canopy.glb")
         models_dir = Path(tempfile.mkdtemp(prefix="fi-test-models-"))
         with mock.patch.object(serve, "OGAME_MODELS_DIR", str(models_dir)):
             serve.export_to_ogame({"glb_name": "canopy.glb", "ship_type": "colonyShip"})
         out = trimesh.load(models_dir / "colonyShip.glb", force="scene")
         self.assertEqual(out.geometry["glass"].visual.material.alphaMode, "BLEND")
-        alpha = np.asarray(out.geometry["glass"].visual.material.baseColorTexture.convert("RGBA"))[..., 3]
-        self.assertGreater(int(alpha.max()), 60)
+        self.assertLess(int(out.geometry["glass"].visual.material.baseColorFactor[3]), 70)
+        self.assertIsNone(out.geometry["glass"].visual.material.baseColorTexture)
+        self.assertIn("glass_bulkhead", out.geometry)
+
+
+class SkeletonSpinSeedTest(unittest.TestCase):
+    def test_colony_ring_core_is_marked_spin_and_nothing_else(self):
+        import numpy as np
+
+        concept = serve.render_skeleton("colonyShip", 512, 512)
+        spin = serve.skeleton_spin_mask("colonyShip", 512, 512)
+        cls = serve.decode_material_id_image(serve.mark_skeleton_spin(serve.generate_material_id_map(concept), spin))
+        marked = cls == serve.SPIN_MATID
+        self.assertGreater(int(marked.sum()), 0.6 * int(spin.sum()))
+        self.assertFalse((marked & ~spin).any())
+        self.assertFalse(serve.skeleton_spin_mask("cruiser", 256, 256).any())
 
 
 class ShipPlatingTest(unittest.TestCase):

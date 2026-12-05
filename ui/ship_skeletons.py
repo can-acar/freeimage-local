@@ -15,6 +15,7 @@ GLASS = (0.12, 0.16, 0.22)
 DOME = (0.5, 0.68, 0.85)
 ENGINE = (0.28, 0.28, 0.3)
 CARGO = (0.72, 0.7, 0.66)
+SPINS = True
 
 
 def loft(sections):
@@ -113,7 +114,7 @@ def colony_ship():
     parts = [
         (cyl(0.3, 3.8, [0, 0, 0]), HULL),
         (trimesh.creation.icosphere(subdivisions=3, radius=0.48).apply_translation([0, 0, 2.05]), DOME),
-        (ring.apply_translation([0, 0, 0.2]), HULL),
+        (ring.apply_translation([0, 0, 0.2]), HULL, SPINS),
         (cyl(0.7, 0.22, [0, 0, 0.2], 48), MID_GREY),
         (cyl(0.6, 0.9, [0, 0, -2.1], 32), HULL),
         (cyl(0.4, 0.2, [0, 0, -2.6], 32), ENGINE),
@@ -155,15 +156,24 @@ SKELETONS = {
 
 
 def skeleton_mesh(name: str) -> trimesh.Trimesh:
-    return trimesh.util.concatenate([m for m, _ in SKELETONS[name]()])
+    return trimesh.util.concatenate([part[0] for part in SKELETONS[name]()])
 
 
-def render_skeleton(name: str, width: int, height: int, hull: tuple = MID_GREY, yaw: float = -40.0, pitch: float = 32.0, fill: float = 0.82) -> Image.Image:
-    parts = [(m, hull if c == HULL else c) for m, c in SKELETONS[name]()]
+def render_skeleton(name: str, width: int, height: int, hull: tuple = MID_GREY) -> Image.Image:
+    return rasterize_skeleton(name, width, height, hull)[0]
+
+
+def skeleton_spin_mask(name: str, width: int, height: int) -> np.ndarray:
+    return rasterize_skeleton(name, width, height, MID_GREY)[1]
+
+
+def rasterize_skeleton(name: str, width: int, height: int, hull: tuple, yaw: float = -40.0, pitch: float = 32.0, fill: float = 0.82) -> tuple[Image.Image, np.ndarray]:
+    parts = [(part[0], hull if part[1] == HULL else part[1], len(part) > 2) for part in SKELETONS[name]()]
     rot = trimesh.transformations.rotation_matrix(np.radians(pitch), [1, 0, 0])[:3, :3]
     rot = rot @ trimesh.transformations.rotation_matrix(np.radians(yaw), [0, 1, 0])[:3, :3]
-    tris = np.concatenate([m.triangles for m, _ in parts]) @ rot.T
-    cols = np.concatenate([np.tile(c, (len(m.faces), 1)) for m, c in parts])
+    tris = np.concatenate([m.triangles for m, _, _ in parts]) @ rot.T
+    cols = np.concatenate([np.tile(c, (len(m.faces), 1)) for m, c, _ in parts])
+    spins = np.concatenate([np.full(len(m.faces), spin) for m, _, spin in parts])
     normals = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
     normals /= np.linalg.norm(normals, axis=1, keepdims=True) + 1e-12
     light = np.array([-0.3, 0.6, 0.75]) / np.linalg.norm([-0.3, 0.6, 0.75])
@@ -173,6 +183,7 @@ def render_skeleton(name: str, width: int, height: int, hull: tuple = MID_GREY, 
     xy = (tris[..., :2] - (lo + hi) / 2) * scale * [1, -1] + [width / 2, height / 2]
     img = np.ones((height, width, 3))
     zbuf = np.full((height, width), -np.inf)
+    spin_mask = np.zeros((height, width), dtype=bool)
     for t in range(len(tris)):
         p = xy[t]
         x0, y0 = np.maximum(np.floor(p.min(0)).astype(int), 0)
@@ -190,4 +201,5 @@ def render_skeleton(name: str, width: int, height: int, hull: tuple = MID_GREY, 
         hit = (w0 >= 0) & (w1 >= 0) & (w2 >= 0) & (depth > zs)
         zs[hit] = depth[hit]
         img[y0 : y1 + 1, x0 : x1 + 1][hit] = shaded[t]
-    return Image.fromarray((img * 255).astype(np.uint8))
+        spin_mask[y0 : y1 + 1, x0 : x1 + 1][hit] = spins[t]
+    return Image.fromarray((img * 255).astype(np.uint8)), spin_mask
