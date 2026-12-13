@@ -130,7 +130,7 @@ class OutputFilesTest(unittest.TestCase):
         cmd = [sys.executable, str(fake), str(port)]
         first = subprocess.Popen(cmd)
         threading.Thread(target=first.wait, daemon=True).start()
-        with mock.patch.multiple(serve, SD_URL=f"http://127.0.0.1:{port}", SD_CMD=cmd, _SD_PID=first.pid, _SD_PROC=None):
+        with mock.patch.multiple(serve, SD_URL=f"http://127.0.0.1:{port}", SD_CMD=cmd, SD_CONTROLNET="cn.safetensors", _SD_CONTROL=False, _SD_PID=first.pid, _SD_PROC=None):
             try:
                 for _ in range(100):
                     if serve.check_sd_server():
@@ -142,8 +142,18 @@ class OutputFilesTest(unittest.TestCase):
                 self.assertTrue(serve.ensure_sd_server())
                 restarted = serve._SD_PROC
                 self.assertNotEqual(restarted.pid, first.pid)
-                serve.stop_sd_server()
+                self.assertTrue(serve.ensure_sd_server(control=True))
+                with_control = serve._SD_PROC
                 self.assertIsNotNone(restarted.poll())
+                self.assertEqual(with_control.args[-2:], ["--control-net", "cn.safetensors"])
+                self.assertTrue(serve.ensure_sd_server(control=True))
+                self.assertIs(serve._SD_PROC, with_control)
+                self.assertTrue(serve.ensure_sd_server())
+                self.assertIs(serve._SD_PROC, with_control)
+                self.assertTrue(serve.ensure_sd_server(control=False))
+                self.assertIsNotNone(with_control.poll())
+                self.assertEqual(serve._SD_PROC.args, cmd)
+                serve.stop_sd_server()
             finally:
                 first.kill()
                 if serve._SD_PROC is not None:
@@ -276,19 +286,19 @@ class OutputFilesTest(unittest.TestCase):
         self.assertIn("<sd_cpp_extra_args>", body["prompt"])
 
     def test_controlnet_is_only_trusted_on_a_server_we_started(self):
-        cmd = ["sd-server", "--control-net", "cn.safetensors"]
-        with mock.patch.object(serve, "ensure_sd_server", return_value=True), mock.patch.object(serve, "SD_CMD", cmd):
+        with mock.patch.object(serve, "ensure_sd_server", return_value=True), mock.patch.object(serve, "SD_CONTROLNET", "cn.safetensors"):
             with mock.patch.object(serve, "_SD_PID", 0):
                 self.assertFalse(serve.controlnet_ready())
             with mock.patch.object(serve, "_SD_PID", 4242):
                 self.assertTrue(serve.controlnet_ready())
-        with mock.patch.object(serve, "ensure_sd_server", return_value=True), mock.patch.object(serve, "SD_CMD", ["sd-server"]), mock.patch.object(serve, "_SD_PID", 4242):
+        with mock.patch.object(serve, "ensure_sd_server", return_value=True), mock.patch.object(serve, "SD_CONTROLNET", ""), mock.patch.object(serve, "_SD_PID", 4242):
+            self.assertFalse(serve.controlnet_ready())
+        with mock.patch.object(serve, "ensure_sd_server", side_effect=RuntimeError("engine did not restart")), mock.patch.object(serve, "SD_CONTROLNET", "cn.safetensors"):
             self.assertFalse(serve.controlnet_ready())
 
     def test_a_dead_engine_pid_stops_trusting_controlnet(self):
         dead = mock.Mock(**{"poll.return_value": 0})
-        cmd = ["sd-server", "--control-net", "cn.safetensors"]
-        with mock.patch.multiple(serve, SD_CMD=cmd, _SD_PID=4242, _SD_PROC=dead), mock.patch.object(serve, "check_sd_server", return_value=True):
+        with mock.patch.multiple(serve, SD_CMD=["sd-server"], SD_CONTROLNET="cn.safetensors", _SD_PID=4242, _SD_PROC=dead), mock.patch.object(serve, "check_sd_server", return_value=True):
             self.assertFalse(serve.controlnet_ready())
             self.assertEqual(serve._SD_PID, 0)
 

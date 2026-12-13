@@ -220,6 +220,8 @@ def check_sd_server() -> bool:
 SD_CMD = os.environ.get("FI_SD_CMD", "").splitlines()
 _SD_PID = int(os.environ.get("FI_SD_PID") or 0)
 _SD_PROC: subprocess.Popen | None = None
+SD_CONTROLNET = os.environ.get("FI_SD_CONTROLNET", "")
+_SD_CONTROL = False
 SD_ENGINE_LABEL = "sd.cpp (int8_convrot)"
 _CONTROLNET_OFF_NOTED = False
 
@@ -254,8 +256,8 @@ def stop_sd_server() -> None:
     _SD_PID, _SD_PROC = 0, None
 
 
-def ensure_sd_server() -> bool:
-    global _SD_PID, _SD_PROC
+def ensure_sd_server(control: bool | None = None) -> bool:
+    global _SD_PID, _SD_PROC, _SD_CONTROL
     if _SD_PROC is not None and _SD_PROC.poll() is not None:
         _SD_PID, _SD_PROC = 0, None
     elif _SD_PID and _SD_PROC is None:
@@ -263,13 +265,17 @@ def ensure_sd_server() -> bool:
             os.kill(_SD_PID, 0)
         except ProcessLookupError:
             _SD_PID = 0
+    t0 = time.time()
+    if _SD_PID and control is not None and _SD_CONTROL != control:
+        stop_sd_server()
     if check_sd_server():
         return True
     if not SD_CMD:
         return False
+    stopped = time.time()
     with open(os.environ.get("FI_SD_LOG", os.devnull), "ab") as log:
-        _SD_PROC = subprocess.Popen(SD_CMD, stdout=log, stderr=subprocess.STDOUT)
-    _SD_PID = _SD_PROC.pid
+        _SD_PROC = subprocess.Popen(SD_CMD + (["--control-net", SD_CONTROLNET] if control else []), stdout=log, stderr=subprocess.STDOUT)
+    _SD_PID, _SD_CONTROL = _SD_PROC.pid, bool(control)
     deadline = time.time() + 300
     while not check_sd_server():
         if _SD_PROC.poll() is not None or time.time() > deadline:
@@ -278,12 +284,17 @@ def ensure_sd_server() -> bool:
             _SD_PID, _SD_PROC = 0, None
             raise RuntimeError(f"Z-Image engine did not restart. Log: {os.environ.get('FI_SD_LOG', 'n/a')}")
         time.sleep(0.5)
+    print(f"sd-server {'with' if control else 'without'} ControlNet: stop {stopped - t0:.1f}s, start {time.time() - stopped:.1f}s")
     return True
 
 
 def controlnet_ready() -> bool:
     global _CONTROLNET_OFF_NOTED
-    if not ensure_sd_server() or "--control-net" not in SD_CMD:
+    try:
+        if not SD_CONTROLNET or not ensure_sd_server(control=True):
+            return False
+    except RuntimeError as e:
+        print(f"ControlNet off: {e}")
         return False
     if not _SD_PID and not _CONTROLNET_OFF_NOTED:
         print("ControlNet off: the running sd-server was not started by fi, so skeletons use img2img")
@@ -2515,7 +2526,7 @@ def png_base64(image: Image.Image) -> str:
 
 
 def render_2d(prompt: str, w: int, h: int, steps: int, seed: int, init_image: Image.Image | None, mask: Image.Image | None = None, strength: float = SKELETON_STRENGTH, control: Image.Image | None = None) -> tuple[Image.Image, str]:
-    if ensure_sd_server():
+    if ensure_sd_server(control=True if control is not None else None):
         if control is not None:
             prompt = f"{prompt} <sd_cpp_extra_args>{json.dumps({'control_image': png_base64(control), 'control_strength': CONTROL_STRENGTH})}</sd_cpp_extra_args>"
         payload = {"prompt": prompt, "width": w, "height": h, "steps": steps, "cfg_scale": 1.0, "seed": seed}
@@ -2595,6 +2606,8 @@ def generate_2d_image(body: dict) -> dict:
     with GPU_LOCK:
         t0 = time.time()
         use_control = bool(ship_skeleton) and controlnet_ready()
+        if not use_control:
+            ensure_sd_server(control=False)
         init_image = render_skeleton(ship_skeleton, w, h, hull_tone_for(prompt)) if ship_skeleton and not use_control else None
         concept_control = skeleton_edges(render_skeleton(ship_skeleton, w, h)) if use_control else None
         image, engine_name = render_2d(effective_prompt, w, h, steps, seed, init_image, control=concept_control)
