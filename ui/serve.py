@@ -2764,6 +2764,9 @@ def generate_trellis2_mesh(rgba_path: Path, seed: int, target_faces: int) -> tup
     extent = float((hi - lo).max())
     if extent > 0:
         mesh.apply_scale(3.6 / extent)
+    nose_to_pos_z = orient_ship_nose_to_pos_z(trimesh.Scene(trimesh.Trimesh(mesh.vertices, mesh.faces, process=False)))
+    if nose_to_pos_z is not None:
+        mesh.apply_transform(nose_to_pos_z)
     verts = np.asarray(mesh.vertices, dtype=np.float32)
     faces = np.asarray(mesh.faces, dtype=np.int32)
     welded_verts, welded_index = np.unique(np.round(verts, 5), axis=0, return_inverse=True)

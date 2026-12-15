@@ -969,7 +969,7 @@ class Trellis2EngineTest(unittest.TestCase):
         def fake(cmd, env, **kwargs):
             box = trimesh.creation.box(extents=[1.0, 1.0, 1.0])
             ball = trimesh.creation.icosphere(subdivisions=3, radius=0.4)
-            ball.apply_translation([2.0, 0.0, 0.0])
+            ball.apply_translation([0.0, 0.0, -2.0])
             ship = trimesh.util.concatenate([box, ball])
             uv = ship.vertices[:, [0, 2]] - ship.vertices[:, [0, 2]].min(axis=0)
             material = trimesh.visual.material.PBRMaterial(baseColorTexture=Image.new("RGB", (8, 8), (200, 10, 10)))
@@ -982,7 +982,7 @@ class Trellis2EngineTest(unittest.TestCase):
         corner_normals = np.asarray(mesh.vertex_normals)[mesh.faces]
         face_normals = np.repeat(np.asarray(mesh.face_normals)[:, None, :], 3, axis=1)
         dots = np.einsum("fcj,fcj->fc", corner_normals, face_normals)
-        on_box = mesh.triangles_center[:, 0] < 0.0
+        on_box = mesh.triangles_center[:, 2] > 0.0
         self.assertGreater(float(dots[on_box].min()), 0.999)
         self.assertLess(float(dots[~on_box].mean()), 0.999)
         glb = OUT_DIR / "trellis-normals.glb"
@@ -990,6 +990,25 @@ class Trellis2EngineTest(unittest.TestCase):
         raw = glb.read_bytes()
         gltf = _json.loads(raw[20 : 20 + struct.unpack("<I", raw[12:16])[0]])
         self.assertIn("NORMAL", gltf["meshes"][0]["primitives"][0]["attributes"])
+
+    def test_a_sideways_trellis_ship_is_turned_nose_first_along_pos_z(self):
+        import numpy as np
+        import trimesh
+
+        def fake(cmd, env, **kwargs):
+            ship = trimesh.creation.cone(radius=0.5, height=3.0)
+            ship.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [0, 1, 0]))
+            ship.apply_scale([1.0, 0.3, 1.0])
+            uv = ship.vertices[:, [0, 2]] - ship.vertices[:, [0, 2]].min(axis=0)
+            ship.visual = trimesh.visual.TextureVisuals(uv=uv, material=trimesh.visual.material.PBRMaterial(baseColorTexture=Image.new("RGB", (8, 8))))
+            ship.export(cmd[cmd.index("--output") + 1] + ".glb")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", side_effect=fake):
+            mesh, _ = serve.generate_trellis2_mesh(Path("ship.rgba.png"), 7, 6000)
+        ext = mesh.extents
+        self.assertGreater(ext[2], 2 * ext[0])
+        self.assertLess(float(mesh.triangles_center[:, 2].mean()), -0.3)
 
     def test_trellis_failure_raises_with_its_log(self):
         failed = mock.Mock(returncode=1, stdout="", stderr="GatedRepoError: dinov3")
