@@ -45,6 +45,7 @@ OUT = Path(os.environ.get("FI_OUT", ROOT / "outputs"))
 SAMPLES = ROOT / "samples"
 OGAME_MODELS_DIR = os.environ.get("OGAME_MODELS_DIR")
 TRELLIS_BIN = Path(os.environ.get("FI_TRELLIS_BIN", Path.home() / "trellis-spike" / "trellis-silicon" / ".venv" / "bin" / "trellis-silicon"))
+DEFAULT_ENGINE_3D = "trellis2" if TRELLIS_BIN.exists() else "hunyuan_sf3d"
 
 OUT.mkdir(parents=True, exist_ok=True)
 SAMPLES.mkdir(parents=True, exist_ok=True)
@@ -2582,8 +2583,8 @@ def generate_2d_image(body: dict) -> dict:
     rear_view = bool(body.get("rear_view", False))
     effective_prompt = apply_region_material_prompt(enforce_vehicle_anatomy_prompt(prompt, bool(body.get("anatomy_guard", True))), material_regions)
     sheet_prompt = rear_view_sheet_prompt(apply_region_material_prompt(enforce_vehicle_anatomy_prompt(prompt, False), material_regions))
-    w = int(body.get("width", 512))
-    h = int(body.get("height", 512))
+    w = int(body.get("width", 1024))
+    h = int(body.get("height", 1024))
     if not (256 <= w <= 2048 and 256 <= h <= 2048 and w % 64 == 0 and h % 64 == 0):
         raise ValueError("Width and height must be multiples of 64 between 256 and 2048.")
     # Z-Image repeats the concept view instead of drawing the other angles once panels reach 1024 px
@@ -2790,9 +2791,9 @@ def generate_3d_mesh(body: dict) -> dict:
     seed = int(raw_seed) if str(raw_seed or "").strip().isdigit() else random.randint(0, 2**31 - 1)
     prompt = str(body.get("prompt", "")).strip()[:2000]
     mode = str(body.get("mode", "img23d"))
-    engine_3d = str(body.get("engine_3d", "hunyuan_sf3d")).strip()
+    engine_3d = str(body.get("engine_3d", DEFAULT_ENGINE_3D)).strip()
     if engine_3d not in ("hunyuan_sf3d", "hunyuan2_sf3d", "sf3d", "hunyuan_pbr", "trellis2"):
-        engine_3d = "hunyuan_sf3d"
+        engine_3d = DEFAULT_ENGINE_3D
     hy_variant = "v2" if engine_3d == "hunyuan2_sf3d" else "mini"
     material_regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else {}
 
@@ -3037,7 +3038,7 @@ def generate_text_to_3d(body: dict) -> dict:
             "steps": int(body.get("steps_3d", body.get("steps", 5))),
             "octree_resolution": int(body.get("octree_resolution", 256)),
             "target_faces": int(body.get("target_faces", 6000)),
-            "engine_3d": str(body.get("engine_3d", "hunyuan_sf3d")),
+            "engine_3d": str(body.get("engine_3d", DEFAULT_ENGINE_3D)),
             "rear_view": rear_view,
             "seed": img_meta["seed"],
             "remove_bg": True,
