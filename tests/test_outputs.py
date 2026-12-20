@@ -938,7 +938,18 @@ class ShipSkeletonTest(unittest.TestCase):
         base.assert_not_called()
 
 
+def blank_rgba() -> Path:
+    path = OUT_DIR / "blank.rgba.png"
+    Image.new("RGBA", (64, 64)).save(path)
+    return path
+
+
 class Trellis2EngineTest(unittest.TestCase):
+    def setUp(self):
+        no_fit = mock.patch.object(serve, "project_photo_onto_uv_pixels", side_effect=lambda mesh, pos, nrm, albedo, source: (albedo, 0.0, 0.0, False, None, None, 1.0, {}))
+        no_fit.start()
+        self.addCleanup(no_fit.stop)
+
     def fake_trellis(self, cmd, env, **kwargs):
         import trimesh
 
@@ -953,11 +964,12 @@ class Trellis2EngineTest(unittest.TestCase):
 
     def test_trellis_mesh_is_centered_scaled_and_keeps_its_texture(self):
         with mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", side_effect=self.fake_trellis):
-            mesh, albedo = serve.generate_trellis2_mesh(Path("ship.rgba.png"), 7, 6000)
+            mesh, albedo = serve.generate_trellis2_mesh(blank_rgba(), 7, 6000)
         self.assertEqual(self.env["BAKE_MAX_FACES"], "6000")
         self.assertAlmostEqual(float(mesh.extents.max()), 3.6, places=4)
         self.assertTrue(abs(mesh.bounds.mean(axis=0)).max() < 1e-5)
         self.assertEqual(albedo.size, (8, 8))
+        self.assertEqual([c for _, c in albedo.convert("RGB").getcolors()], [(200, 10, 10)])
 
     def test_trellis_mesh_gets_creased_normals_that_reach_the_glb(self):
         import json as _json
@@ -978,7 +990,7 @@ class Trellis2EngineTest(unittest.TestCase):
             return mock.Mock(returncode=0, stdout="", stderr="")
 
         with mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", side_effect=fake):
-            mesh, _ = serve.generate_trellis2_mesh(Path("ship.rgba.png"), 7, 6000)
+            mesh, _ = serve.generate_trellis2_mesh(blank_rgba(), 7, 6000)
         corner_normals = np.asarray(mesh.vertex_normals)[mesh.faces]
         face_normals = np.repeat(np.asarray(mesh.face_normals)[:, None, :], 3, axis=1)
         dots = np.einsum("fcj,fcj->fc", corner_normals, face_normals)
@@ -1005,16 +1017,66 @@ class Trellis2EngineTest(unittest.TestCase):
             return mock.Mock(returncode=0, stdout="", stderr="")
 
         with mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", side_effect=fake):
-            mesh, _ = serve.generate_trellis2_mesh(Path("ship.rgba.png"), 7, 6000)
+            mesh, _ = serve.generate_trellis2_mesh(blank_rgba(), 7, 6000)
         ext = mesh.extents
         self.assertGreater(ext[2], 2 * ext[0])
         self.assertLess(float(mesh.triangles_center[:, 2].mean()), -0.3)
+
+    def test_the_concept_is_projected_into_the_trellis_texture_when_the_camera_fits(self):
+        import numpy as np
+
+        def projection(coverage):
+            def fake(mesh, pos, nrm, albedo, source):
+                return np.tile([0.0, 0.0, 1.0], (len(albedo), 1)), 0.9, coverage, True, None, None, 1.0, {}
+
+            return fake
+
+        for coverage, expected in ((0.4, (0, 0, 255)), (0.0, (200, 10, 10))):
+            with mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", side_effect=self.fake_trellis), mock.patch.object(serve, "project_photo_onto_uv_pixels", side_effect=projection(coverage)):
+                mesh, albedo = serve.generate_trellis2_mesh(blank_rgba(), 7, 6000)
+            self.assertIn(expected, [c for _, c in albedo.convert("RGB").getcolors()])
+            self.assertIs(mesh.visual.material.baseColorTexture, albedo)
+
+    def test_a_failing_projection_keeps_the_trellis_texture(self):
+        with mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", side_effect=self.fake_trellis), mock.patch.object(serve, "project_photo_onto_uv_pixels", side_effect=ValueError("no camera")):
+            _, albedo = serve.generate_trellis2_mesh(blank_rgba(), 7, 6000)
+        self.assertEqual([c for _, c in albedo.convert("RGB").getcolors()], [(200, 10, 10)])
+
+    def test_uv_gbuffer_rows_match_a_glb_texture_after_export_and_load(self):
+        import numpy as np
+        import trimesh
+
+        quad = trimesh.Trimesh(vertices=[[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]], faces=[[0, 1, 2], [0, 2, 3]], process=False)
+        quad.visual = trimesh.visual.TextureVisuals(uv=[[0, 0], [1, 0], [1, 1], [0, 1]], material=trimesh.visual.material.PBRMaterial(baseColorTexture=Image.new("RGB", (4, 4))))
+        path = OUT_DIR / "uv-roundtrip.glb"
+        quad.export(str(path))
+        loaded = trimesh.load(str(path), force="mesh")
+        mask, pos, _ = serve.rasterize_uv_gbuffer(loaded, 4, 4)
+        grid = np.zeros((4, 4, 3), dtype=np.float32)
+        grid[mask] = pos
+        self.assertLess(float(grid[3, 0, 2]), 0.25)
+        self.assertGreater(float(grid[0, 0, 2]), 0.75)
+
+    def test_uv_gbuffer_interpolates_position_and_normal_per_texel(self):
+        import numpy as np
+        import trimesh
+
+        quad = trimesh.Trimesh(vertices=[[0, 0, 0], [2, 0, 0], [2, 0, 4], [0, 0, 4]], faces=[[0, 1, 2], [0, 2, 3]], process=False)
+        quad.visual = trimesh.visual.TextureVisuals(uv=[[0, 0], [1, 0], [1, 1], [0, 1]])
+        mask, pos, nrm = serve.rasterize_uv_gbuffer(quad, 8, 4)
+        self.assertEqual(int(mask.sum()), 32)
+        grid = np.zeros((8, 4, 3), dtype=np.float32)
+        grid[mask] = pos
+        self.assertAlmostEqual(float(grid[7, 0, 0]), 0.25, places=4)
+        self.assertAlmostEqual(float(grid[7, 0, 2]), 0.25, places=4)
+        self.assertAlmostEqual(float(grid[0, 3, 2]), 3.75, places=4)
+        self.assertTrue(np.allclose(np.abs(nrm[:, 1]), 1.0, atol=1e-5))
 
     def test_trellis_failure_raises_with_its_log(self):
         failed = mock.Mock(returncode=1, stdout="", stderr="GatedRepoError: dinov3")
         with mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", return_value=failed):
             with self.assertRaisesRegex(RuntimeError, "GatedRepoError"):
-                serve.generate_trellis2_mesh(Path("ship.rgba.png"), 7, 6000)
+                serve.generate_trellis2_mesh(blank_rgba(), 7, 6000)
 
 
 class XatlasUnwrapTest(unittest.TestCase):

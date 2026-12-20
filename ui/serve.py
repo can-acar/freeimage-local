@@ -1098,6 +1098,34 @@ def project_photo_onto_uv_pixels(
     return blended, float(cam["iou"]), float((w_final > 0.3).mean()), sym is not None, uv_matid, relief, k, view_ious
 
 
+def rasterize_uv_gbuffer(mesh: trimesh.Trimesh, height: int, width: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    tri_uv = np.asarray(mesh.visual.uv, dtype=np.float64)[mesh.faces] * [width, height]
+    tri_uv[:, :, 1] = height - tri_uv[:, :, 1]
+    face_of = np.full((height, width), -1, dtype=np.int64)
+    bary = np.zeros((height, width, 3), dtype=np.float32)
+    for f, (a, b, c) in enumerate(tri_uv):
+        det = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+        x0, y0 = np.maximum(np.floor(tri_uv[f].min(axis=0)).astype(int), 0)
+        x1, y1 = np.minimum(np.ceil(tri_uv[f].max(axis=0)).astype(int), [width - 1, height - 1])
+        if abs(det) < 1e-12 or x1 < x0 or y1 < y0:
+            continue
+        ys, xs = np.mgrid[y0 : y1 + 1, x0 : x1 + 1]
+        px, py = xs + 0.5 - c[0], ys + 0.5 - c[1]
+        l0 = ((b[1] - c[1]) * px + (c[0] - b[0]) * py) / det
+        l1 = ((c[1] - a[1]) * px + (a[0] - c[0]) * py) / det
+        l2 = 1.0 - l0 - l1
+        inside = (l0 >= -1e-4) & (l1 >= -1e-4) & (l2 >= -1e-4)
+        face_of[ys[inside], xs[inside]] = f
+        bary[ys[inside], xs[inside]] = np.stack([l0[inside], l1[inside], l2[inside]], axis=1)
+    mask = face_of >= 0
+    fid = face_of[mask]
+    weights = bary[mask][:, :, None]
+    pos = (np.asarray(mesh.vertices)[mesh.faces][fid] * weights).sum(axis=1)
+    nrm = (np.asarray(mesh.vertex_normals)[mesh.faces][fid] * weights).sum(axis=1)
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-8)
+    return mask, pos.astype(np.float32), nrm.astype(np.float32)
+
+
 def compute_vertex_cavity_ao(mesh: trimesh.Trimesh) -> np.ndarray:
     verts = np.asarray(mesh.vertices, dtype=np.float32)
     v_nrms = np.asarray(mesh.vertex_normals, dtype=np.float32)
@@ -2740,6 +2768,26 @@ def resolve_material_id_2d(body: dict, source_image_url: str, item_id: str) -> t
     return None, None
 
 
+def project_concept_into_albedo(mesh: trimesh.Trimesh, albedo: Image.Image, rgba_path: Path) -> Image.Image:
+    texture = np.asarray(albedo.convert("RGBA"), dtype=np.float32) / 255.0
+    rgb = texture[:, :, :3]
+    texel_mask, texel_pos, texel_nrm = rasterize_uv_gbuffer(mesh, *rgb.shape[:2])
+    if not texel_mask.any():
+        return albedo
+    with Image.open(rgba_path) as concept:
+        projected, photo_iou, photo_coverage, *_ = project_photo_onto_uv_pixels(mesh, texel_pos, texel_nrm, rgb[texel_mask], concept.convert("RGBA"))
+    print(f"TRELLIS concept projection: iou {photo_iou:.3f}, coverage {photo_coverage:.3f}")
+    if photo_coverage <= 0.0:
+        return albedo
+    rgb[texel_mask] = projected
+    gap, nearest = distance_transform_edt(~texel_mask, return_indices=True)
+    seam = (gap > 0) & (gap <= 4)
+    rgb[seam] = rgb[nearest[0][seam], nearest[1][seam]]
+    projected_albedo = Image.fromarray((texture * 255.0).round().astype(np.uint8)).convert(albedo.mode)
+    mesh.visual.material.baseColorTexture = projected_albedo
+    return projected_albedo
+
+
 def generate_trellis2_mesh(rgba_path: Path, seed: int, target_faces: int) -> tuple[trimesh.Trimesh, Image.Image]:
     if not TRELLIS_BIN.exists():
         raise RuntimeError(f"TRELLIS.2 is not installed at {TRELLIS_BIN}")
@@ -2768,6 +2816,10 @@ def generate_trellis2_mesh(rgba_path: Path, seed: int, target_faces: int) -> tup
     nose_to_pos_z = orient_ship_nose_to_pos_z(trimesh.Scene(trimesh.Trimesh(mesh.vertices, mesh.faces, process=False)))
     if nose_to_pos_z is not None:
         mesh.apply_transform(nose_to_pos_z)
+    try:
+        albedo = project_concept_into_albedo(mesh, albedo, rgba_path)
+    except Exception as exc:
+        print(f"TRELLIS concept projection skipped: {exc}")
     verts = np.asarray(mesh.vertices, dtype=np.float32)
     faces = np.asarray(mesh.faces, dtype=np.int32)
     welded_verts, welded_index = np.unique(np.round(verts, 5), axis=0, return_inverse=True)
