@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -27,6 +28,170 @@ class OutputFilesTest(unittest.TestCase):
     def setUp(self):
         for p in OUT_DIR.iterdir():
             p.unlink()
+
+    def test_view_sheet_splits_into_concept_rear_and_side_images(self):
+        sizes = []
+
+        def fake_render(prompt, w, h, steps, seed, init_image):
+            sizes.append((w, h))
+            p = w // 3
+            sheet = Image.new("RGB", (w, h), "white")
+            sheet.paste((200, 40, 40), (16, 200, p - 16, 312))
+            sheet.paste((40, 40, 200), (p + 156, 156, 2 * p - 156, 356))
+            sheet.paste((40, 200, 40), (2 * p - 100, 290, 3 * p - 20, 350))
+            return sheet, "fake"
+
+        with mock.patch.object(serve, "render_2d", side_effect=fake_render):
+            meta = serve.generate_2d_image({"prompt": "battlecruiser", "width": 1024, "height": 1024, "seed": 7, "rear_view": True})
+        self.assertEqual(sizes[0], (1920, 640))
+        views = {v: Image.open(OUT_DIR / f"{meta['id']}.{v}.png") for v in ("rear", "side")}
+        with Image.open(OUT_DIR / meta["name"]) as front:
+            self.assertEqual(front.size, (640, 640))
+            self.assertEqual(front.getpixel((320, 320)), (200, 40, 40))
+        self.assertEqual(views["rear"].getpixel((320, 320)), (40, 40, 200))
+        self.assertEqual(views["side"].getpixel((320, 320)), (40, 200, 40))
+        for img in views.values():
+            img.close()
+        self.assertEqual(meta["rear_url"], f"/outputs/{meta['id']}.rear.png")
+        self.assertEqual(meta["side_url"], f"/outputs/{meta['id']}.side.png")
+        for view in ("rear", "side"):
+            hit = serve.resolve_view_image(meta["url"], view)
+            self.assertIsNotNone(hit)
+            hit.close()
+        serve.delete_output_item({"id": meta["id"]})
+        self.assertFalse((OUT_DIR / f"{meta['id']}.rear.png").exists())
+        self.assertFalse((OUT_DIR / f"{meta['id']}.side.png").exists())
+
+    def test_rear_view_drops_a_rear_panel_that_repeats_the_front_view(self):
+        def same_twice(prompt, w, h, steps, seed, init_image):
+            sheet = Image.new("RGB", (w, h), "white")
+            for x0 in (0, w // 3, 2 * w // 3):
+                sheet.paste((120, 120, 120), (x0 + 40, 180, x0 + w // 3 - 40, 330))
+            return sheet, "fake"
+
+        with mock.patch.object(serve, "render_2d", side_effect=same_twice):
+            meta = serve.generate_2d_image({"prompt": "cruiser", "width": 512, "height": 512, "seed": 8, "rear_view": True})
+        self.assertIsNone(meta["rear_url"])
+        self.assertIsNone(meta["side_url"])
+        self.assertFalse((OUT_DIR / f"{meta['id']}.rear.png").exists())
+
+    def test_view_sheet_swaps_a_side_profile_drawn_in_the_middle(self):
+        def swapped(prompt, w, h, steps, seed, init_image):
+            p = w // 3
+            sheet = Image.new("RGB", (w, h), "white")
+            sheet.paste((200, 40, 40), (40, 150, p - 40, 400))
+            sheet.paste((40, 200, 40), (p + 10, 280, 2 * p - 10, 340))
+            sheet.paste((40, 40, 200), (2 * p + 150, 180, 3 * p - 150, 380))
+            return sheet, "fake"
+
+        with mock.patch.object(serve, "render_2d", side_effect=swapped):
+            meta = serve.generate_2d_image({"prompt": "cruiser", "width": 640, "height": 640, "seed": 11, "rear_view": True})
+        with Image.open(OUT_DIR / f"{meta['id']}.rear.png") as rear, Image.open(OUT_DIR / f"{meta['id']}.side.png") as side:
+            self.assertEqual(rear.getpixel((320, 320)), (40, 40, 200))
+            self.assertEqual(side.getpixel((320, 320)), (40, 200, 40))
+
+    def test_sd_server_is_stopped_for_3d_and_restarted_for_2d(self):
+        import socket
+        import subprocess
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        fake = OUT_DIR / "fake_sd.py"
+        fake.write_text(
+            "import http.server, sys\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        self.send_response(200); self.end_headers(); self.wfile.write(b'[]')\n"
+            "    def log_message(self, *a): pass\n"
+            "http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n"
+        )
+        cmd = [sys.executable, str(fake), str(port)]
+        first = subprocess.Popen(cmd)
+        threading.Thread(target=first.wait, daemon=True).start()
+        with mock.patch.multiple(serve, SD_URL=f"http://127.0.0.1:{port}", SD_CMD=cmd, _SD_PID=first.pid, _SD_PROC=None):
+            try:
+                for _ in range(100):
+                    if serve.check_sd_server():
+                        break
+                    time.sleep(0.05)
+                serve.unload_models(hunyuan=False, sf3d=False, rembg=False, zimage=True)
+                self.assertIsNotNone(first.poll())
+                self.assertFalse(serve.check_sd_server())
+                self.assertTrue(serve.ensure_sd_server())
+                restarted = serve._SD_PROC
+                self.assertNotEqual(restarted.pid, first.pid)
+                serve.stop_sd_server()
+                self.assertIsNotNone(restarted.poll())
+            finally:
+                first.kill()
+                if serve._SD_PROC is not None:
+                    serve._SD_PROC.kill()
+                fake.unlink(missing_ok=True)
+
+    def test_view_sheet_with_only_two_ships_keeps_no_extra_views(self):
+        def two_ships(prompt, w, h, steps, seed, init_image):
+            sheet = Image.new("RGB", (w, h), "white")
+            sheet.paste((120, 120, 120), (40, 180, w // 3 - 40, 330))
+            sheet.paste((90, 90, 90), (2 * w // 3 + 30, 250, w - 30, 300))
+            return sheet, "fake"
+
+        with mock.patch.object(serve, "render_2d", side_effect=two_ships):
+            meta = serve.generate_2d_image({"prompt": "cruiser", "width": 512, "height": 512, "seed": 9, "rear_view": True})
+        self.assertIsNone(meta["rear_url"])
+        self.assertIsNone(meta["side_url"])
+        with Image.open(OUT_DIR / meta["name"]) as concept:
+            self.assertEqual(concept.size, (512, 512))
+
+    def test_rear_view_prompt_drops_view_clauses_but_keeps_the_ship(self):
+        sheet = serve.rear_view_sheet_prompt("Heavy cruiser seen from a front-left 3/4 isometric angle, twin rear engines, isolated on white background")
+        subject = sheet.split("The spaceship: ", 1)[1].split(". Again:", 1)[0]
+        self.assertEqual(subject, "Heavy cruiser, twin rear engines")
+
+    def test_rear_camera_fit_stays_away_from_the_front_camera(self):
+        import numpy as np
+        import trimesh
+        from scipy.ndimage import binary_dilation, binary_fill_holes
+
+        hull = trimesh.creation.box(extents=(1.0, 0.4, 3.0))
+        pts = np.asarray(trimesh.sample.sample_surface(hull, 20000)[0], np.float32)
+        x, y, _, _ = serve.project_points_camera(pts, 180.0, 20.0, 0.0, 0.0)
+        span = max(np.ptp(x), np.ptp(y))
+        sil = np.zeros((200, 200), bool)
+        sil[np.round((y.max() - y) / span * 199).astype(int), np.round((x - x.min()) / span * 199).astype(int)] = True
+        sil = binary_fill_holes(binary_dilation(sil, iterations=2))
+        sil = sil[: sil.any(axis=1).nonzero()[0].max() + 1, : sil.any(axis=0).nonzero()[0].max() + 1].astype(np.float32)
+        rgb = np.ones(sil.shape + (3,), np.float32)
+
+        def az_gap(cam, az):
+            return abs((cam["az"] - az + 180.0) % 360.0 - 180.0)
+
+        self.assertLess(az_gap(serve.fit_camera_to_rgba(hull, rgb, sil, avoid_az=0.0), 180.0), 30.0)
+        self.assertLess(az_gap(serve.fit_camera_to_rgba(hull, rgb, sil, avoid_az=180.0), 0.0), 30.0)
+
+    def test_rear_view_sheet_with_a_skeleton_sends_three_skeleton_angles_to_img2img(self):
+        sent = {}
+        buf = io.BytesIO()
+        Image.new("RGB", (1536, 512), (255, 255, 255)).save(buf, format="PNG")
+        reply = json.dumps({"images": [base64.b64encode(buf.getvalue()).decode()]}).encode()
+
+        def fake_urlopen(req, timeout=None):
+            sent["url"] = req.full_url
+            sent["body"] = json.loads(req.data)
+            return io.BytesIO(reply)
+
+        with mock.patch.object(serve, "ensure_sd_server", return_value=True), mock.patch.object(serve.urllib.request, "urlopen", fake_urlopen):
+            meta = serve.generate_2d_image({"prompt": "cruiser", "width": 512, "height": 512, "rear_view": True, "ship_skeleton": "cruiser"})
+        for leftover in serve.OUT.glob(f"{meta['id']}*"):
+            leftover.unlink()
+
+        self.assertTrue(sent["url"].endswith("/sdapi/v1/img2img"))
+        init = Image.open(io.BytesIO(base64.b64decode(sent["body"]["init_images"][0]))).convert("RGB")
+        self.assertEqual(init.size, (1536, 512))
+        concept, rear, side = (init.crop((i * 512, 0, (i + 1) * 512, 512)) for i in range(3))
+        self.assertEqual(concept.tobytes(), serve.render_skeleton("cruiser", 512, 512).tobytes())
+        self.assertIs(serve.order_rear_and_side(rear, side)[1], side)
+        self.assertFalse(serve.view_repeats_concept(concept, rear))
 
     def test_delete_rejects_ids_that_leave_outputs(self):
         for bad in ("../x", "a/b", "..", ""):
@@ -171,6 +336,23 @@ class OgameExportTest(unittest.TestCase):
         tails = [out.graph[n][0][2, 3] for n in out.graph.nodes if str(n).startswith("engine_")]
         self.assertEqual(len(tails), 2)
         self.assertTrue(all(abs(z + 2.4) < 0.05 for z in tails))
+
+    def test_round_nozzles_on_a_flat_tail_face_get_one_flame_each(self):
+        import trimesh
+
+        hull = trimesh.creation.box(extents=[1.0, 0.5, 4.0])
+        parts = [hull]
+        for x in (-0.25, 0.25):
+            nozzle = trimesh.creation.cylinder(radius=0.12, height=0.06, sections=48)
+            nozzle.apply_translation([x, 0.0, -2.01])
+            parts.append(nozzle)
+        scene = trimesh.Scene(trimesh.util.concatenate(parts))
+        serve.add_engine_anchors(scene)
+        engines = sorted(scene.graph[n][0][:3, 3].tolist() for n in scene.graph.nodes if str(n).startswith("engine_"))
+        self.assertEqual(len(engines), 2)
+        for (x, _, z), want_x in zip(engines, (-0.25, 0.25)):
+            self.assertAlmostEqual(x, want_x, delta=0.03)
+            self.assertAlmostEqual(z, -2.04, delta=0.03)
 
     def test_engine_anchors_ignore_a_lone_rear_spike(self):
         import numpy as np
@@ -619,6 +801,66 @@ class ShipSkeletonTest(unittest.TestCase):
         self.assertEqual(calls["kwargs"]["strength"], serve.SKELETON_STRENGTH)
         self.assertEqual(calls["kwargs"]["image"].size, (320, 256))
         base.assert_not_called()
+
+
+class Trellis2EngineTest(unittest.TestCase):
+    def fake_trellis(self, cmd, env, **kwargs):
+        import trimesh
+
+        self.env = env
+        box = trimesh.creation.box(extents=[0.7, 0.25, 1.0])
+        uv = box.vertices[:, [0, 2]] - box.vertices[:, [0, 2]].min(axis=0)
+        material = trimesh.visual.material.PBRMaterial(baseColorTexture=Image.new("RGB", (8, 8), (200, 10, 10)))
+        box.visual = trimesh.visual.TextureVisuals(uv=uv, material=material)
+        box.apply_translation([5.0, 1.0, -2.0])
+        box.export(cmd[cmd.index("--output") + 1] + ".glb")
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    def test_trellis_mesh_is_centered_scaled_and_keeps_its_texture(self):
+        with mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", side_effect=self.fake_trellis):
+            mesh, albedo = serve.generate_trellis2_mesh(Path("ship.rgba.png"), 7, 6000)
+        self.assertEqual(self.env["BAKE_MAX_FACES"], "6000")
+        self.assertAlmostEqual(float(mesh.extents.max()), 3.6, places=4)
+        self.assertTrue(abs(mesh.bounds.mean(axis=0)).max() < 1e-5)
+        self.assertEqual(albedo.size, (8, 8))
+
+    def test_trellis_mesh_gets_creased_normals_that_reach_the_glb(self):
+        import json as _json
+        import struct
+
+        import numpy as np
+        import trimesh
+
+        def fake(cmd, env, **kwargs):
+            box = trimesh.creation.box(extents=[1.0, 1.0, 1.0])
+            ball = trimesh.creation.icosphere(subdivisions=3, radius=0.4)
+            ball.apply_translation([2.0, 0.0, 0.0])
+            ship = trimesh.util.concatenate([box, ball])
+            uv = ship.vertices[:, [0, 2]] - ship.vertices[:, [0, 2]].min(axis=0)
+            material = trimesh.visual.material.PBRMaterial(baseColorTexture=Image.new("RGB", (8, 8), (200, 10, 10)))
+            ship.visual = trimesh.visual.TextureVisuals(uv=uv, material=material)
+            ship.export(cmd[cmd.index("--output") + 1] + ".glb")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", side_effect=fake):
+            mesh, _ = serve.generate_trellis2_mesh(Path("ship.rgba.png"), 7, 6000)
+        corner_normals = np.asarray(mesh.vertex_normals)[mesh.faces]
+        face_normals = np.repeat(np.asarray(mesh.face_normals)[:, None, :], 3, axis=1)
+        dots = np.einsum("fcj,fcj->fc", corner_normals, face_normals)
+        on_box = mesh.triangles_center[:, 0] < 0.0
+        self.assertGreater(float(dots[on_box].min()), 0.999)
+        self.assertLess(float(dots[~on_box].mean()), 0.999)
+        glb = OUT_DIR / "trellis-normals.glb"
+        mesh.export(str(glb))
+        raw = glb.read_bytes()
+        gltf = _json.loads(raw[20 : 20 + struct.unpack("<I", raw[12:16])[0]])
+        self.assertIn("NORMAL", gltf["meshes"][0]["primitives"][0]["attributes"])
+
+    def test_trellis_failure_raises_with_its_log(self):
+        failed = mock.Mock(returncode=1, stdout="", stderr="GatedRepoError: dinov3")
+        with mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "GatedRepoError"):
+                serve.generate_trellis2_mesh(Path("ship.rgba.png"), 7, 6000)
 
 
 class XatlasUnwrapTest(unittest.TestCase):

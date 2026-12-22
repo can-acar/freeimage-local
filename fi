@@ -25,12 +25,12 @@ usage() { sed -n '2,15p' "$ROOT/fi" | sed 's/^# \{0,1\}//'; }
 
 start_engine() {
   engine_args
+  SD_CMD=("$FI_HOME/bin/sd-server" --listen-ip 127.0.0.1 --listen-port "$SD_PORT" "${FI_ARGS[@]}" --steps 8)
   if curl -sf "http://127.0.0.1:$SD_PORT/sdapi/v1/sd-models" >/dev/null 2>&1; then return; fi
   info "loading the model (first start takes a moment)…"
-  "$FI_HOME/bin/sd-server" --listen-ip 127.0.0.1 --listen-port "$SD_PORT" "${FI_ARGS[@]}" --steps 8 \
-    >"$FI_HOME/server.log" 2>&1 &
+  "${SD_CMD[@]}" >"$FI_HOME/server.log" 2>&1 &
   SD_PID=$!
-  trap 'kill $SD_PID 2>/dev/null || true' EXIT INT TERM
+  trap 'ps -p "$SD_PID" -o comm= 2>/dev/null | grep -q sd-server && kill "$SD_PID" 2>/dev/null || true' EXIT INT TERM
   local i=0
   until curl -sf "http://127.0.0.1:$SD_PORT/sdapi/v1/sd-models" >/dev/null 2>&1; do
     kill -0 "$SD_PID" 2>/dev/null || { tail -20 "$FI_HOME/server.log"; die "engine stopped. Log: $FI_HOME/server.log"; }
@@ -65,18 +65,20 @@ cmd_generate() {
 }
 
 cmd_serve() {
-  local py="python3"
+  local py="python3" sd_cmd=""
   if [ -x "$ROOT/.venv/bin/python" ]; then py="$ROOT/.venv/bin/python"; fi
   if [ -x "$FI_HOME/bin/sd-server" ] && [ -f "$FI_HOME/models/z_image_turbo_int8_convrot.safetensors" ]; then
     engine_args
     start_engine
+    sd_cmd="$(printf '%s\n' "${SD_CMD[@]}")"
     ok "engine ready ($FI_DEVICE)"
   else
     detect_platform
     info "sd-server models not present; using PyTorch MPS Z-Image-Turbo + Hunyuan3D-2mini ($FI_DEVICE)"
   fi
   ok "open http://localhost:$UI_PORT"
-  FI_SD_URL="http://127.0.0.1:$SD_PORT" FI_OUT="$ROOT/outputs" "$py" "$ROOT/ui/serve.py" --port "$UI_PORT"
+  FI_SD_URL="http://127.0.0.1:$SD_PORT" FI_SD_CMD="$sd_cmd" FI_SD_PID="${SD_PID:-}" FI_SD_LOG="$FI_HOME/server.log" \
+    FI_OUT="$ROOT/outputs" "$py" "$ROOT/ui/serve.py" --port "$UI_PORT"
 }
 
 cmd_bench() {

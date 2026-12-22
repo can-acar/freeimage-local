@@ -1,0 +1,55 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "fi-serve",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "OGAME_MODELS_DIR=/Users/r00t/Projects/ogame/packages/client/public/assets/models exec ./fi serve"
+      ],
+      "port": 7861
+    },
+    {
+      "name": "fi-serve-masklock",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd /Users/r00t/Projects/freeimage-local-masklock && FI_HOME=/Users/r00t/Projects/freeimage-local/.fi exec ./fi serve"
+      ],
+      "port": 7861
+    },
+    {
+      "name": "ogame-client",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd /Users/r00t/Projects/ogame/packages/client && exec npm run dev"
+      ],
+      "port": 3000
+    },
+    {
+      "name": "ogame-server",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd /Users/r00t/Projects/ogame/packages/server && exec npm run dev"
+      ],
+      "port": 3001
+    },
+    {
+      "name": "cmp17",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "7890",
+        "--bind",
+        "127.0.0.1",
+        "--directory",
+        "/tmp/cmp17"
+      ],
+      "port": 7890
+    }
+  ]
+}

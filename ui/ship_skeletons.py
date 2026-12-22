@@ -16,6 +16,7 @@ DOME = (0.5, 0.68, 0.85)
 ENGINE = (0.28, 0.28, 0.3)
 CARGO = (0.72, 0.7, 0.66)
 SPINS = True
+SHEET_VIEWS = ((-40.0, 32.0), (180.0, 10.0), (-90.0, 8.0))
 
 
 def loft(sections):
@@ -161,6 +162,13 @@ def skeleton_mesh(name: str) -> trimesh.Trimesh:
 
 def render_skeleton(name: str, width: int, height: int, hull: tuple = MID_GREY) -> Image.Image:
     return rasterize_skeleton(name, width, height, hull)[0]
+
+
+def render_skeleton_sheet(name: str, panel_width: int, height: int, hull: tuple = MID_GREY) -> Image.Image:
+    sheet = Image.new("RGB", (3 * panel_width, height), "white")
+    for i, (yaw, pitch) in enumerate(SHEET_VIEWS):
+        sheet.paste(rasterize_skeleton(name, panel_width, height, hull, yaw, pitch)[0], (i * panel_width, 0))
+    return sheet
 
 
 def skeleton_spin_mask(name: str, width: int, height: int) -> np.ndarray:

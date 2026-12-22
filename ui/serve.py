@@ -8,7 +8,10 @@ import json
 import os
 import random
 import re
+import signal
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -26,7 +29,7 @@ from PIL import Image, ImageOps
 from scipy.ndimage import binary_closing, binary_dilation, binary_erosion, binary_opening, binary_fill_holes, distance_transform_edt, gaussian_filter, label, map_coordinates, maximum_filter, sobel
 from scipy.spatial import cKDTree
 
-from ship_skeletons import SKELETONS, hull_tone_for, render_skeleton, skeleton_spin_mask
+from ship_skeletons import SKELETONS, hull_tone_for, render_skeleton, render_skeleton_sheet, skeleton_spin_mask
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -40,6 +43,7 @@ SD_URL = os.environ.get("FI_SD_URL", "http://127.0.0.1:7860")
 OUT = Path(os.environ.get("FI_OUT", ROOT / "outputs"))
 SAMPLES = ROOT / "samples"
 OGAME_MODELS_DIR = os.environ.get("OGAME_MODELS_DIR")
+TRELLIS_BIN = Path(os.environ.get("FI_TRELLIS_BIN", Path.home() / "trellis-spike" / "trellis-silicon" / ".venv" / "bin" / "trellis-silicon"))
 
 OUT.mkdir(parents=True, exist_ok=True)
 SAMPLES.mkdir(parents=True, exist_ok=True)
@@ -189,6 +193,8 @@ def unload_models(
                 except Exception:
                     pass
             globals()[attr] = None
+    if zimage:
+        stop_sd_server()
     if hunyuan:
         _HUNYUAN_VARIANT = None
     release_gpu_memory()
@@ -208,6 +214,61 @@ def check_sd_server() -> bool:
             return res.status == 200
     except Exception:
         return False
+
+
+SD_CMD = os.environ.get("FI_SD_CMD", "").splitlines()
+_SD_PID = int(os.environ.get("FI_SD_PID") or 0)
+_SD_PROC: subprocess.Popen | None = None
+
+
+def stop_sd_server() -> None:
+    global _SD_PID, _SD_PROC
+    if not SD_CMD or not _SD_PID:
+        return
+    if _SD_PROC is not None:
+        _SD_PROC.terminate()
+        try:
+            _SD_PROC.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            _SD_PROC.kill()
+            _SD_PROC.wait()
+    else:
+        for sig, wait_s in ((signal.SIGTERM, 30), (signal.SIGKILL, 5)):
+            try:
+                os.kill(_SD_PID, sig)
+            except ProcessLookupError:
+                break
+            deadline = time.time() + wait_s
+            while time.time() < deadline:
+                try:
+                    os.kill(_SD_PID, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.2)
+            else:
+                continue
+            break
+    _SD_PID, _SD_PROC = 0, None
+
+
+def ensure_sd_server() -> bool:
+    global _SD_PID, _SD_PROC
+    if check_sd_server():
+        return True
+    if not SD_CMD:
+        return False
+    with open(os.environ.get("FI_SD_LOG", os.devnull), "ab") as log:
+        _SD_PROC = subprocess.Popen(SD_CMD, stdout=log, stderr=subprocess.STDOUT)
+    _SD_PID = _SD_PROC.pid
+    deadline = time.time() + 300
+    while not check_sd_server():
+        if _SD_PROC.poll() is not None or time.time() > deadline:
+            _SD_PROC.kill()
+            _SD_PROC.wait()
+            _SD_PID, _SD_PROC = 0, None
+            raise RuntimeError(f"Z-Image engine did not restart. Log: {os.environ.get('FI_SD_LOG', 'n/a')}")
+        time.sleep(0.5)
+    return True
 
 
 def get_zimage_pipeline():
@@ -254,6 +315,9 @@ def get_hunyuan_pipeline(dtype: torch.dtype | None = None, variant_key: str = "m
     if variant_key == "v2":
         repo = "tencent/Hunyuan3D-2"
         subfolder = "hunyuan3d-dit-v2-0-turbo"
+    elif variant_key == "mv":
+        repo = "tencent/Hunyuan3D-2mv"
+        subfolder = "hunyuan3d-dit-v2-mv"
     else:
         repo = "tencent/Hunyuan3D-2mini"
         subfolder = "hunyuan3d-dit-v2-mini-turbo"
@@ -564,6 +628,7 @@ def fit_camera_to_rgba(
     sample_sf3d_rgb: np.ndarray | None = None,
     sample_pts: np.ndarray | None = None,
     sample_nrms: np.ndarray | None = None,
+    avoid_az: float | None = None,
 ) -> dict:
     if sample_pts is None or sample_nrms is None:
         pts, face_ids = trimesh.sample.sample_surface(mesh, 10000)
@@ -603,8 +668,11 @@ def fit_camera_to_rgba(
         iou = float(inter) / max(union, 1)
         return iou, x_p, y_p, cx, cy, span, cam_dir
 
+    def az_allowed(az: float) -> bool:
+        return avoid_az is None or abs((az - avoid_az + 180.0) % 360.0 - 180.0) >= 90.0
+
     candidates = []
-    for az in range(0, 360, 15):
+    for az in filter(az_allowed, range(0, 360, 15)):
         for el in range(-15, 65, 10):
             for dist in (0.0, 5.0, 8.0):
                 iou, _, _, _, _, _, _ = eval_iou(float(az), float(el), 0.0, dist)
@@ -616,7 +684,7 @@ def fit_camera_to_rgba(
     for iou, az, el, rl, dist in candidates[:4]:
         opp_az = (az + 180.0) % 360.0
         for opp_el in (el, max(10.0, abs(el))):
-            if (opp_az, opp_el, dist) not in seen:
+            if (opp_az, opp_el, dist) not in seen and az_allowed(opp_az):
                 opp_iou, _, _, _, _, _, _ = eval_iou(opp_az, opp_el, rl, dist)
                 pool.append((opp_iou, opp_az, opp_el, rl, dist))
                 seen.add((opp_az, opp_el, dist))
@@ -664,6 +732,8 @@ def fit_camera_to_rgba(
                         for dd in dd_opts:
                             nd = max(0.0, d0 + dd) if d0 > 0.0 else 0.0
                             naz = (az0 + daz) % 360.0
+                            if not az_allowed(naz):
+                                continue
                             nel = float(np.clip(el0 + del_, -80.0, 80.0))
                             nrl = float(np.clip(rl0 + drl, -30.0, 30.0))
                             s = eval_iou(naz, nel, nrl, nd)[0]
@@ -817,18 +887,15 @@ def world_gradient_to_bake(grad_world: np.ndarray, world_pos: np.ndarray, bake_p
     return (grad_bake * keep_len).astype(np.float32)
 
 
-def project_photo_onto_uv_pixels(
+def photo_projector(
     mesh: trimesh.Trimesh,
-    gb_world_pos: np.ndarray,
-    gb_world_nrm: np.ndarray,
-    sf3d_albedo: np.ndarray,
     source_rgba: Image.Image,
     sample_pts: np.ndarray | None = None,
     sample_nrms: np.ndarray | None = None,
     sample_sf3d_rgb: np.ndarray | None = None,
     material_id_2d: np.ndarray | None = None,
-    ship_plating: bool = False,
-) -> tuple[np.ndarray, float, float, bool, np.ndarray | None, np.ndarray | None, float]:
+    avoid_az: float | None = None,
+):
     clean_rgb, crop_alpha, dist_in, (y0, y1, x0, x1) = prepare_projection_source(source_rgba)
     clean_rgb = delight_projection_rgb(clean_rgb, crop_alpha)
     cam = fit_camera_to_rgba(
@@ -838,9 +905,10 @@ def project_photo_onto_uv_pixels(
         sample_sf3d_rgb=sample_sf3d_rgb,
         sample_pts=sample_pts,
         sample_nrms=sample_nrms,
+        avoid_az=avoid_az,
     )
     if cam["iou"] < 0.72:
-        return calibrate_albedo_to_source(sf3d_albedo, source_rgba), cam["iou"], 0.0, False, None, None, 1.0
+        return cam, None, 1.0
     photo_src = upscale_photo_rgb(clean_rgb)
     k = photo_src.shape[0] / clean_rgb.shape[0]
 
@@ -909,9 +977,33 @@ def project_photo_onto_uv_pixels(
         weight = (w_face * w_edge * z_vis.astype(np.float32)).astype(np.float32)
         return photo_rgb, weight, sampled_matid
 
+    return cam, eval_projection, k
+
+
+def project_photo_onto_uv_pixels(
+    mesh: trimesh.Trimesh,
+    gb_world_pos: np.ndarray,
+    gb_world_nrm: np.ndarray,
+    sf3d_albedo: np.ndarray,
+    source_rgba: Image.Image,
+    sample_pts: np.ndarray | None = None,
+    sample_nrms: np.ndarray | None = None,
+    sample_sf3d_rgb: np.ndarray | None = None,
+    material_id_2d: np.ndarray | None = None,
+    ship_plating: bool = False,
+    rear_rgba: Image.Image | None = None,
+    side_rgba: Image.Image | None = None,
+) -> tuple[np.ndarray, float, float, bool, np.ndarray | None, np.ndarray | None, float, dict]:
+    cam, eval_projection, k = photo_projector(mesh, source_rgba, sample_pts, sample_nrms, sample_sf3d_rgb, material_id_2d)
+    if eval_projection is None:
+        if rear_rgba is not None or side_rgba is not None:
+            print(f"Rear and side photos skipped: front camera fit failed (iou {cam['iou']:.3f})")
+        return calibrate_albedo_to_source(sf3d_albedo, source_rgba), cam["iou"], 0.0, False, None, None, 1.0, {}
+
     photo_rgb, w_photo, uv_matid = eval_projection(gb_world_pos, gb_world_nrm)
     sym = detect_symmetry_plane(np.asarray(mesh.vertices, dtype=np.float32))
     w_final = w_photo.copy()
+    mir_pos = mir_nrm = None
     if sym is not None:
         sym_axis, sym_center = sym
         mir_pos = gb_world_pos.copy()
@@ -929,6 +1021,25 @@ def project_photo_onto_uv_pixels(
 
     if uv_matid is not None:
         uv_matid = np.where(w_final > 0.25, uv_matid, 0).astype(np.int32)
+
+    view_ious = {}
+    for view, view_rgba, avoid_az in (("rear", rear_rgba, cam["az"]), ("side", side_rgba, None)):
+        if view_rgba is None:
+            continue
+        view_cam, view_projection, _ = photo_projector(mesh, view_rgba, sample_pts, sample_nrms, sample_sf3d_rgb, avoid_az=avoid_az)
+        view_ious[view] = view_cam["iou"]
+        if view_projection is not None:
+            # shortcut: extra views only recolour texels, their material IDs stay the front's; add a matid map per view if side-only glass or lights show up
+            view_rgb, w_view, _ = view_projection(gb_world_pos, gb_world_nrm)
+            if mir_pos is not None:
+                mir_view_rgb, w_mir_view, _ = view_projection(mir_pos, mir_nrm)
+                w_mir_view = w_mir_view * 0.92
+                use_mir = np.clip((w_mir_view - w_view) / 0.25, 0.0, 1.0)[:, None]
+                view_rgb = view_rgb * (1.0 - use_mir) + mir_view_rgb * use_mir
+                w_view = np.maximum(w_view, w_mir_view)
+            use_view = np.clip((w_view - w_final) / 0.25, 0.0, 1.0)[:, None]
+            photo_rgb = photo_rgb * (1.0 - use_view) + view_rgb * use_view
+            w_final = np.maximum(w_final, w_view)
 
     overlap = w_final > 0.55
     if ship_plating and int(overlap.sum()) >= 256:
@@ -952,7 +1063,7 @@ def project_photo_onto_uv_pixels(
 
     blended = np.clip(photo_rgb * w_final[:, None] + hidden_fill * (1.0 - w_final[:, None]), 0.0, 1.0).astype(np.float32)
     relief = None if plating_grad is None else (plating_grad * (1.0 - w_final[:, None])).astype(np.float32)
-    return blended, float(cam["iou"]), float((w_final > 0.3).mean()), sym is not None, uv_matid, relief, k
+    return blended, float(cam["iou"]), float((w_final > 0.3).mean()), sym is not None, uv_matid, relief, k, view_ious
 
 
 def compute_vertex_cavity_ao(mesh: trimesh.Trimesh) -> np.ndarray:
@@ -1261,6 +1372,8 @@ def bake_sf3d_triplane_onto_mesh(
     material_regions: dict | None = None,
     highpoly_gltf_verts: np.ndarray | None = None,
     highpoly_faces: np.ndarray | None = None,
+    rear_rgba: Image.Image | None = None,
+    side_rgba: Image.Image | None = None,
 ) -> tuple[trimesh.Trimesh, Image.Image]:
     from sf3d.models.mesh import Mesh
     from sf3d.models.utils import convert_data, dilate_fill, float32_to_uint8_np, normalize
@@ -1391,8 +1504,9 @@ def bake_sf3d_triplane_onto_mesh(
 
         uv_matid_fg = None
         photo_iou = photo_coverage = photo_upscale = None
+        view_ious = {}
         if source_rgba is not None and len(albedo_fg_np) > 0:
-            albedo_fg_np, photo_iou, photo_coverage, _, uv_matid_fg, plating_relief, photo_upscale = project_photo_onto_uv_pixels(
+            albedo_fg_np, photo_iou, photo_coverage, _, uv_matid_fg, plating_relief, photo_upscale, view_ious = project_photo_onto_uv_pixels(
                 welded_gltf_mesh,
                 gb_world_pos,
                 gb_world_nrm,
@@ -1403,6 +1517,8 @@ def bake_sf3d_triplane_onto_mesh(
                 sample_sf3d_rgb=sample_sf3d_rgb,
                 material_id_2d=material_id_2d,
                 ship_plating=bool((material_regions or {}).get("plating", False)),
+                rear_rgba=rear_rgba,
+                side_rgba=side_rgba,
             )
             if plating_relief is not None:
                 relief_bake = world_gradient_to_bake(plating_relief, gb_world_pos, gb_pos.detach().cpu().numpy())
@@ -1617,6 +1733,7 @@ def bake_sf3d_triplane_onto_mesh(
         "photo_iou": None if photo_iou is None else round(photo_iou, 3),
         "photo_coverage": None if photo_coverage is None else round(photo_coverage, 3),
         "photo_upscale": photo_upscale,
+        **{f"{view}_iou": round(iou, 3) for view, iou in view_ious.items()},
     }
     if matid_uv_np is not None and (matid_uv_np == SPIN_MATID).any():
         spin_texels = Image.fromarray((matid_uv_np == SPIN_MATID).astype(np.uint8) * 255, mode="L")
@@ -2159,7 +2276,8 @@ def generate_material_id_map(pil_image: Image.Image) -> Image.Image:
     tinted = tinted_glass_blobs(fg & (rgb[:, :, 2] > rgb[:, :, 0] + 0.15) & (sat > 0.22) & (val > 0.3), fg, sat)
     is_emissive = fg & ~tinted & (sat > 0.45) & (val > 0.58)
     is_accent = fg & ~tinted & ~is_emissive & (sat > 0.30) & (val >= 0.25)
-    is_glass = fg & ~is_emissive & ~is_accent & (tinted | ((val < 0.27) & (sat < 0.38) & (edge < 0.35)))
+    # dark low-saturation pixels used to count as glass too, but on concepts they are shadows, nozzles and seams far more often than canopies
+    is_glass = fg & ~is_emissive & ~is_accent & tinted
     is_mech = fg & ~is_emissive & ~is_accent & ~is_glass & ((val < 0.42) | (edge > 0.48))
     is_hull = fg & ~is_emissive & ~is_accent & ~is_glass & ~is_mech
 
@@ -2258,8 +2376,68 @@ def enforce_vehicle_anatomy_prompt(prompt: str, enabled: bool = True) -> str:
     return f"{prompt}{suffix}"[:2000]
 
 
+SEEN_FROM_RE = re.compile(r"\s*\b(?:seen|viewed|shown) from [^,]*", re.I)
+VIEW_CLAUSE_RE = re.compile(r"3/4|isometric|\bisolated\b|\b(?:front|rear|back|side|top|bottom)(?:-(?:left|right))?\s+(?:view|angle|perspective)\b", re.I)
+
+
+def rear_view_sheet_prompt(prompt: str) -> str:
+    clauses = SEEN_FROM_RE.sub("", prompt).split(",")
+    subject = ", ".join(c.strip() for c in clauses if c.strip() and not VIEW_CLAUSE_RE.search(c))
+    return (
+        "Three-panel reference sheet showing the exact same spaceship three times side by side on a pure white background, "
+        "each ship fully inside its own panel with white space between the panels. "
+        "Left panel: front-left 3/4 isometric view from slightly above. "
+        "Middle panel: rear view from directly behind and slightly above, showing the engine nozzles at the stern. "
+        "Right panel: exact side profile view of the ship's left side at eye level, nose pointing left, flat orthographic. "
+        "Identical design, proportions, colors and details in all panels, no text, no labels. "
+        f"The spaceship: {subject[:1300]}. "
+        "Again: the middle panel is seen from behind with the engine nozzles facing the viewer, "
+        "the right panel is a pure side profile with the nose pointing left."
+    )[:2000]
+
+
+def split_view_sheet(sheet: Image.Image, size: int) -> list[Image.Image]:
+    ink = np.asarray(sheet.convert("RGB"), np.int16).min(axis=2) < 235
+    cols = np.flatnonzero(ink.sum(axis=0) > 2)
+    if len(cols) == 0:
+        return []
+    min_gap = max(4, sheet.width // 60)
+    breaks = np.flatnonzero(np.diff(cols) > min_gap)
+    runs = zip(np.r_[cols[0], cols[breaks + 1]], np.r_[cols[breaks], cols[-1]] + 1)
+    ships = []
+    for x0, x1 in runs:
+        rows = np.flatnonzero(ink[:, x0:x1].any(axis=1))
+        y0, y1 = int(rows[0]), int(rows[-1]) + 1
+        side = max(int(max(x1 - x0, y1 - y0) * 1.12), size)
+        canvas = Image.new("RGB", (side, side), "white")
+        canvas.paste(sheet.convert("RGB").crop((x0, y0, x1, y1)), ((side - (x1 - x0)) // 2, (side - (y1 - y0)) // 2))
+        ships.append(canvas if side == size else canvas.resize((size, size), Image.Resampling.LANCZOS))
+    return ships
+
+
+def ink_aspect(image: Image.Image) -> float:
+    ink = np.asarray(image.convert("RGB"), np.int16).min(axis=2) < 235
+    rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
+    return (cols[-1] - cols[0] + 1) / (rows[-1] - rows[0] + 1) if len(rows) else 0.0
+
+
+def order_rear_and_side(rear: Image.Image, side: Image.Image) -> tuple[Image.Image | None, Image.Image | None]:
+    rear_aspect, side_aspect = ink_aspect(rear), ink_aspect(side)
+    if side_aspect > max(2.0, rear_aspect):
+        return rear, side
+    if rear_aspect > max(2.0, side_aspect):
+        return side, rear
+    return rear, None
+
+
+def view_repeats_concept(concept: Image.Image, view: Image.Image) -> bool:
+    # shortcut: silhouette IoU against the concept; a straight front/rear pair can pass 0.7 too, upgrade if that layout is ever generated
+    a, b = (np.asarray(p.convert("RGB").resize((256, 256)), np.float32).min(axis=2) < 235 for p in (concept, view))
+    return float((a & b).sum() / max((a | b).sum(), 1)) > 0.7
+
+
 def render_2d(prompt: str, w: int, h: int, steps: int, seed: int, init_image: Image.Image | None) -> tuple[Image.Image, str]:
-    if check_sd_server():
+    if ensure_sd_server():
         payload = {"prompt": prompt, "width": w, "height": h, "steps": steps, "cfg_scale": 1.0, "seed": seed}
         endpoint = "txt2img"
         if init_image is not None:
@@ -2308,19 +2486,24 @@ def generate_2d_image(body: dict) -> dict:
     if not prompt:
         raise ValueError("Write a prompt first.")
     material_regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else {}
-    effective_prompt = enforce_vehicle_anatomy_prompt(prompt, bool(body.get("anatomy_guard", True)))
+    rear_view = bool(body.get("rear_view", False))
+    effective_prompt = enforce_vehicle_anatomy_prompt(prompt, bool(body.get("anatomy_guard", True)) and not rear_view)
     effective_prompt = apply_region_material_prompt(effective_prompt, material_regions)
     w = int(body.get("width", 512))
     h = int(body.get("height", 512))
     if not (256 <= w <= 2048 and 256 <= h <= 2048 and w % 64 == 0 and h % 64 == 0):
         raise ValueError("Width and height must be multiples of 64 between 256 and 2048.")
+    if rear_view:
+        effective_prompt = rear_view_sheet_prompt(effective_prompt)
+        # Z-Image repeats the concept view instead of drawing the other angles once panels reach 1024 px
+        w = h = min(h, 640)
     steps = max(1, min(int(body.get("steps", 6)), 30))
     raw_seed = body.get("seed")
     seed = int(raw_seed) if str(raw_seed or "").strip().isdigit() else random.randint(0, 2**31 - 1)
     ship_skeleton = str(body.get("ship_skeleton") or "").strip()
     if ship_skeleton and ship_skeleton not in SKELETONS:
         raise ValueError(f"Unknown ship skeleton: {ship_skeleton}")
-    init_image = render_skeleton(ship_skeleton, w, h, hull_tone_for(prompt)) if ship_skeleton else None
+    init_image = (render_skeleton_sheet if rear_view else render_skeleton)(ship_skeleton, w, h, hull_tone_for(prompt)) if ship_skeleton else None
     if init_image is not None:
         # img2img only denoises strength x steps, so short turbo runs lose their detail pass
         steps = max(steps, 8)
@@ -2332,13 +2515,33 @@ def generate_2d_image(body: dict) -> dict:
 
     with GPU_LOCK:
         t0 = time.time()
-        image, engine_name = render_2d(effective_prompt, w, h, steps, seed, init_image)
+        image, engine_name = render_2d(effective_prompt, 3 * w if rear_view else w, h, steps, seed, init_image)
+        extra_views = []
+        if rear_view:
+            ships = split_view_sheet(image, w)
+            if len(ships) == 3:
+                image = ships[0]
+                rear, side = order_rear_and_side(ships[1], ships[2])
+                if side is None:
+                    print("Side view rejected: no panel looks like a side profile")
+                for view, ship in (("rear", rear), ("side", side)):
+                    if ship is None:
+                        continue
+                    if view_repeats_concept(image, ship):
+                        print(f"{view.capitalize()} view rejected: it repeats the concept view")
+                    else:
+                        ship.save(OUT / f"{item_id}.{view}.png")
+                        extra_views.append(view)
+            else:
+                print(f"View sheet rejected: expected 3 separate ships, found {len(ships)}")
+                image = ships[0] if ships else image.crop((0, 0, w, h))
         image.save(out_path)
         secs = round(time.time() - t0, 2)
 
     with Image.open(out_path) as gen_img:
         matid_img = generate_material_id_map(gen_img)
-        if ship_skeleton:
+        # shortcut: the sheet's concept panel is re-cropped, so its spin mask no longer lines up; spinning parts stay unmarked until the crop offset is tracked
+        if ship_skeleton and not rear_view:
             matid_img = mark_skeleton_spin(matid_img, skeleton_spin_mask(ship_skeleton, w, h))
         matid_img.save(OUT / matid_name)
         pbr_urls = save_2d_pbr_maps(item_id, gen_img, matid_img, material_regions=material_regions)
@@ -2360,6 +2563,8 @@ def generate_2d_image(body: dict) -> dict:
         **pbr_urls,
         "material_regions": material_regions,
         "ship_skeleton": ship_skeleton or None,
+        "rear_url": f"/outputs/{item_id}.rear.png" if "rear" in extra_views else None,
+        "side_url": f"/outputs/{item_id}.side.png" if "side" in extra_views else None,
         "prompt": prompt,
         "width": w,
         "height": h,
@@ -2403,6 +2608,19 @@ def resolve_input_image(body: dict, item_id: str) -> tuple[Image.Image, str]:
     raise ValueError("Provide an uploaded image, sample_name, or source_url.")
 
 
+MV_VIEW_KEYS = {"rear": "back", "side": "left"}
+
+
+def resolve_view_image(source_image_url: str, view: str) -> Image.Image | None:
+    if not source_image_url.startswith("/outputs/"):
+        return None
+    candidate = OUT / f"{Path(source_image_url[len('/outputs/'):]).stem}.{view}.png"
+    if SAFE_NAME.match(candidate.name) and candidate.is_file():
+        with Image.open(candidate) as img:
+            return img.convert("RGB")
+    return None
+
+
 def resolve_material_id_2d(body: dict, source_image_url: str, item_id: str) -> tuple[np.ndarray | None, str | None]:
     matid_b64 = body.get("matid_base64")
     if matid_b64:
@@ -2432,6 +2650,45 @@ def resolve_material_id_2d(body: dict, source_image_url: str, item_id: str) -> t
     return None, None
 
 
+def generate_trellis2_mesh(rgba_path: Path, seed: int, target_faces: int) -> tuple[trimesh.Trimesh, Image.Image]:
+    if not TRELLIS_BIN.exists():
+        raise RuntimeError(f"TRELLIS.2 is not installed at {TRELLIS_BIN}")
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp) / "trellis"
+        run = subprocess.run(
+            [str(TRELLIS_BIN), str(rgba_path), "--seed", str(seed), "--output", str(base), "--pipeline-type", "512", "--texture-size", "2048"],
+            env=os.environ | {"BAKE_MAX_FACES": str(target_faces), "PYTORCH_ENABLE_MPS_FALLBACK": "1"},
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=600,
+        )
+        glb = base.with_suffix(".glb")
+        if run.returncode != 0 or not glb.exists():
+            raise RuntimeError(f"TRELLIS.2 failed (exit {run.returncode}): {(run.stdout + run.stderr)[-800:]}")
+        mesh = trimesh.load(glb, force="mesh")
+    albedo = getattr(getattr(mesh.visual, "material", None), "baseColorTexture", None)
+    if albedo is None:
+        raise RuntimeError("TRELLIS.2 GLB has no baseColor texture")
+    lo, hi = mesh.bounds
+    mesh.apply_translation(-(lo + hi) * 0.5)
+    extent = float((hi - lo).max())
+    if extent > 0:
+        mesh.apply_scale(3.6 / extent)
+    verts = np.asarray(mesh.vertices, dtype=np.float32)
+    faces = np.asarray(mesh.faces, dtype=np.int32)
+    welded_verts, welded_index = np.unique(np.round(verts, 5), axis=0, return_inverse=True)
+    corners = faces.reshape(-1)
+    shaded = trimesh.Trimesh(
+        vertices=verts[corners],
+        faces=np.arange(len(corners), dtype=np.int32).reshape(-1, 3),
+        vertex_normals=compute_creased_unwelded_normals(welded_verts, welded_index.reshape(-1)[faces], crease_angle_deg=38.0),
+        process=False,
+    )
+    shaded.visual = trimesh.visual.TextureVisuals(uv=np.asarray(mesh.visual.uv)[corners], material=mesh.visual.material)
+    return shaded, albedo
+
+
 def generate_3d_mesh(body: dict) -> dict:
     steps = max(1, min(int(body.get("steps", 5)), 30))
     octree_resolution = max(128, min(int(body.get("octree_resolution", 256)), 384))
@@ -2442,7 +2699,7 @@ def generate_3d_mesh(body: dict) -> dict:
     prompt = str(body.get("prompt", "")).strip()[:2000]
     mode = str(body.get("mode", "img23d"))
     engine_3d = str(body.get("engine_3d", "hunyuan_sf3d")).strip()
-    if engine_3d not in ("hunyuan_sf3d", "hunyuan2_sf3d", "sf3d", "hunyuan_pbr"):
+    if engine_3d not in ("hunyuan_sf3d", "hunyuan2_sf3d", "sf3d", "hunyuan_pbr", "trellis2"):
         engine_3d = "hunyuan_sf3d"
     hy_variant = "v2" if engine_3d == "hunyuan2_sf3d" else "mini"
     material_regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else {}
@@ -2450,6 +2707,9 @@ def generate_3d_mesh(body: dict) -> dict:
     item_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{seed}"
     pil_image, source_image_url = resolve_input_image(body, item_id)
     material_id_2d, matid_url = resolve_material_id_2d(body, source_image_url, item_id)
+    use_views = engine_3d not in ("sf3d", "trellis2") and bool(body.get("rear_view", False))
+    view_images = {view: resolve_view_image(source_image_url, view) for view in MV_VIEW_KEYS} if use_views else {}
+    view_rgbas: dict[str, Image.Image] = {}
 
     rgba_name = f"{item_id}.rgba.png"
     tex_name = f"{item_id}.texture.png"
@@ -2472,13 +2732,23 @@ def generate_3d_mesh(body: dict) -> dict:
                 rgba_image = pil_image.convert("RGBA")
 
             rgba_image.save(OUT / rgba_name)
-            if material_id_2d is None:
+            for view, view_image in view_images.items():
+                if view_image is None:
+                    continue
+                view_rgba = (get_background_remover()(view_image) if remove_bg else view_image).convert("RGBA")
+                if int(np.asarray(view_rgba.getchannel("A")).max()) > 20:
+                    view_rgba.save(OUT / f"{item_id}.{view}.rgba.png")
+                    view_rgbas[view] = view_rgba
+            if view_rgbas:
+                hy_variant = "mv"
+                steps = max(steps, 30)
+            if material_id_2d is None and engine_3d != "trellis2":
                 auto_matid = generate_material_id_map(rgba_image)
                 auto_matid_name = f"{item_id}.matid.png"
                 auto_matid.save(OUT / auto_matid_name)
                 material_id_2d = decode_material_id_image(auto_matid)
                 matid_url = f"/outputs/{auto_matid_name}"
-            unload_models(hunyuan=False, sf3d=False, rembg=True, zimage=False)
+            unload_models(hunyuan=False, sf3d=False, rembg=True, zimage=True)
 
             if engine_3d == "sf3d":
                 out_mesh, albedo_image = generate_sf3d_mesh_and_texture(
@@ -2489,8 +2759,17 @@ def generate_3d_mesh(body: dict) -> dict:
                     material_regions=material_regions,
                 )
                 engine_label = "SF3D (Stable Fast 3D 3.75G)"
+            elif engine_3d == "trellis2":
+                unload_models(hunyuan=True, sf3d=True, rembg=False, zimage=False)
+                out_mesh, albedo_image = generate_trellis2_mesh(OUT / rgba_name, seed, target_faces)
+                engine_label = "TRELLIS.2-4B (512, PBR 2K)"
             else:
+                mv_label = f"Hunyuan3D-2mv (front + {' + '.join(view_rgbas)})"
                 hunyuan_rgba = prepare_square_rgba(rgba_image, target_size=1024)
+                if view_rgbas:
+                    hunyuan_rgba = {"front": hunyuan_rgba} | {
+                        MV_VIEW_KEYS[view]: prepare_square_rgba(rgba, target_size=1024) for view, rgba in view_rgbas.items()
+                    }
                 pipeline = get_hunyuan_pipeline(variant_key=hy_variant)
                 try:
                     mesh = pipeline(
@@ -2562,16 +2841,20 @@ def generate_3d_mesh(body: dict) -> dict:
                         material_regions=material_regions,
                         highpoly_gltf_verts=hp_normalized,
                         highpoly_faces=faces,
+                        rear_rgba=view_rgbas.get("rear"),
+                        side_rgba=view_rgbas.get("side"),
                     )
                     del scene_codes, global_dict, ref_mesh, sf3d_model
                     engine_label = (
-                        "Hunyuan3D-2 Pro (2.6B) + SF3D 2K PBR"
+                        f"{mv_label} + SF3D AI Paint"
+                        if hy_variant == "mv"
+                        else "Hunyuan3D-2 Pro (2.6B) + SF3D 2K PBR"
                         if engine_3d == "hunyuan2_sf3d"
                         else "Hunyuan3D-2mini + SF3D AI Paint"
                     )
                 else:
                     out_mesh, albedo_image = apply_baked_texture(out_mesh, rgba_image)
-                    engine_label = "Hunyuan3D-2mini + Sci-Fi Atlas"
+                    engine_label = f"{mv_label} + Sci-Fi Atlas" if hy_variant == "mv" else "Hunyuan3D-2mini + Sci-Fi Atlas"
 
             albedo_image.save(OUT / tex_name)
             spin_status = out_mesh.metadata.pop("spin_status", None)
@@ -2596,6 +2879,8 @@ def generate_3d_mesh(body: dict) -> dict:
         "prompt": prompt or Path(source_image_url).stem,
         "source_image_url": source_image_url,
         "rgba_image_url": f"/outputs/{rgba_name}",
+        "rear_rgba_url": f"/outputs/{item_id}.rear.rgba.png" if "rear" in view_rgbas else None,
+        "side_rgba_url": f"/outputs/{item_id}.side.rgba.png" if "side" in view_rgbas else None,
         "matid_url": matid_url,
         "material_regions": material_regions,
         "spin": spin_status,
@@ -2606,8 +2891,8 @@ def generate_3d_mesh(body: dict) -> dict:
         "vertices": int(len(out_mesh.vertices)),
         "faces": int(len(out_mesh.faces)),
         "extents": [round(float(x), 3) for x in out_mesh.extents],
-        "steps": steps,
-        "octree_resolution": octree_resolution,
+        "steps": None if engine_3d == "trellis2" else steps,
+        "octree_resolution": None if engine_3d == "trellis2" else octree_resolution,
         "target_faces": target_faces,
         "seed": seed,
         "seconds": secs,
@@ -2626,7 +2911,8 @@ def generate_text_to_3d(body: dict) -> dict:
     auto_isolate = bool(body.get("auto_isolate_prompt", True))
     material_regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else {}
     concept_prompt = prompt
-    if auto_isolate and "white background" not in prompt.lower():
+    rear_view = bool(body.get("rear_view", False))
+    if auto_isolate and not rear_view and "white background" not in prompt.lower():
         concept_prompt = (
             f"{prompt}, isolated centered 3D asset on solid plain white studio background, "
             "isometric 3/4 view, sharp edges, no ground shadows"
@@ -2645,6 +2931,7 @@ def generate_text_to_3d(body: dict) -> dict:
             "anatomy_guard": body.get("anatomy_guard", True),
             "material_regions": material_regions,
             "ship_skeleton": body.get("ship_skeleton"),
+            "rear_view": rear_view,
         }
     )
 
@@ -2659,6 +2946,7 @@ def generate_text_to_3d(body: dict) -> dict:
             "octree_resolution": int(body.get("octree_resolution", 256)),
             "target_faces": int(body.get("target_faces", 6000)),
             "engine_3d": str(body.get("engine_3d", "hunyuan_sf3d")),
+            "rear_view": rear_view,
             "seed": img_meta["seed"],
             "remove_bg": True,
         }
@@ -2669,16 +2957,79 @@ def generate_text_to_3d(body: dict) -> dict:
     return mesh_meta
 
 
+def rear_nozzles(scene: trimesh.Scene, grid: int = 240, samples: int = 1_000_000) -> list[tuple[float, float, float, float]]:
+    # nozzles are the round rims on the tail face (-Z), found as Hough circles on its depth map and returned as (x, y, z, radius)
+    # shortcut: only mirror pairs and one centre nozzle count, so a deliberately asymmetric engine layout falls back to the face clusters
+    from skimage.feature import canny
+    from skimage.transform import hough_circle, hough_circle_peaks
+
+    parts = [scene.geometry[name].copy().apply_transform(matrix) for node in scene.graph.nodes_geometry for matrix, name in [scene.graph[node]] if not str(node).startswith(("glass", "cockpit"))]
+    mesh = trimesh.util.concatenate([p for p in parts if isinstance(p, trimesh.Trimesh) and len(p.faces)])
+    if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) < 8:
+        return []
+    facing = mesh.face_normals[:, 2] < -0.2
+    if int(facing.sum()) < 4:
+        return []
+    pts, _ = trimesh.sample.sample_surface(mesh.submesh([np.flatnonzero(facing)], append=True), samples, seed=0)
+    lo, hi = mesh.bounds
+    length = float(hi[2] - lo[2])
+    width = float(max(hi[0] - lo[0], hi[1] - lo[1]))
+    centre = 0.5 * (lo + hi)
+    px = width / (grid - 1)
+    ix = np.clip(np.round((pts[:, 0] - centre[0]) / px + grid / 2).astype(int), 0, grid - 1)
+    iy = np.clip(np.round((centre[1] - pts[:, 1]) / px + grid / 2).astype(int), 0, grid - 1)
+    key = iy * grid + ix
+    order = np.lexsort((pts[:, 2], key))
+    nearest = order[np.r_[True, key[order][1:] != key[order][:-1]]]
+    depth = np.full(grid * grid, hi[2])
+    depth[key[nearest]] = pts[nearest, 2]
+    depth = depth.reshape(grid, grid)
+    seen = np.zeros(grid * grid, dtype=bool)
+    seen[key[nearest]] = True
+    seen = seen.reshape(grid, grid)
+    gaps = distance_transform_edt(~seen, return_distances=False, return_indices=True)
+    depth = np.where(binary_fill_holes(binary_closing(seen, iterations=2)), depth[gaps[0], gaps[1]], hi[2])
+    near = depth < lo[2] + 0.2 * length
+    edges = canny(depth, sigma=1.5, low_threshold=0.002 * length, high_threshold=0.006 * length) & near
+    if int(edges.sum()) < 16:
+        return []
+    radii = np.arange(int(0.03 * grid), int(0.2 * grid))
+    votes = hough_circle(edges, radii)
+    gap = int(0.06 * grid)
+    strength, xs, ys, rs = hough_circle_peaks(votes, radii, min_xdistance=gap, min_ydistance=gap, total_num_peaks=8)
+    keep = strength >= max(0.35, 0.75 * float(strength.max(initial=0)))
+    rows, cols = np.mgrid[0:grid, 0:grid]
+    found = []
+    for x, y, r in zip(xs[keep], ys[keep], rs[keep]):
+        rim = near & ((rows - y) ** 2 + (cols - x) ** 2 <= r * r)
+        if rim.any():
+            found.append(((x - grid / 2) * px + centre[0], centre[1] - (y - grid / 2) * px, float(depth[rim].min()), float(r) * px))
+    tol = 0.06 * width
+    paired: list[tuple[float, float, float, float]] = []
+    for f in found:
+        if f in paired or abs(f[0] - centre[0]) < tol:
+            continue
+        mate = next((g for g in found if g is not f and g not in paired and abs((f[0] - centre[0]) + (g[0] - centre[0])) < tol and abs(f[1] - g[1]) < tol), None)
+        if mate is not None:
+            paired += [f, mate]
+    centred = [f for f in found if abs(f[0] - centre[0]) < tol][:1]
+    return paired + centred
+
+
 def orient_ship_nose_to_pos_z(scene: trimesh.Scene) -> np.ndarray | None:
-    # the game's ships fly along +Z with Y up; the wider end of the long axis is treated as the engine side
+    # the game's ships fly along +Z with Y up; stored engine anchors, else the wider end of the long axis, pick the engine side
     # shortcut: boxy hulls with equal-width ends can come out reversed, add a manual flip if that shows up
     verts = np.asarray(scene.to_geometry().vertices, dtype=np.float64)
     if len(verts) < 8:
         return None
     yaw = -np.pi / 2 if ship_long_axis(verts) == 0 else 0.0
     rot = trimesh.transformations.rotation_matrix(yaw, [0, 1, 0])
-    pts = trimesh.transform_points(verts, rot)
-    if ship_tail_sign(pts, 2) > 0:
+    tail_at_pos_z = ship_tail_sign(trimesh.transform_points(verts, rot), 2) > 0
+    flames = [(rot @ scene.graph[n][0])[:3, :3] @ [0.0, 0.0, -1.0] for n in scene.graph.nodes if str(n).startswith("engine_")]
+    along = float(np.mean([f[2] / (np.linalg.norm(f) + 1e-12) for f in flames])) if flames else 0.0
+    if abs(along) > 0.5:
+        tail_at_pos_z = along > 0
+    if tail_at_pos_z:
         rot = trimesh.transformations.rotation_matrix(np.pi, [0, 1, 0]) @ rot
     scene.apply_transform(rot)
     return rot
@@ -3014,6 +3365,12 @@ def add_engine_anchors(scene: trimesh.Scene, max_engines: int = 4) -> None:
     length, width = float(hi[2] - lo[2]), float(max(hi[0] - lo[0], hi[1] - lo[1]))
     if min(hi[0] - lo[0], hi[1] - lo[1]) > 0.85 * length:
         return
+    nozzles = rear_nozzles(scene)
+    if nozzles:
+        for i, (x, y, z, radius) in enumerate(nozzles[:max_engines]):
+            matrix = trimesh.transformations.translation_matrix([x, y, z])
+            scene.graph.update(frame_from=scene.graph.base_frame, frame_to=f"engine_{i}", matrix=matrix @ np.diag([radius, radius, radius, 1.0]))
+        return
     centroids, normals, areas = mesh.triangles_center, mesh.face_normals, mesh.area_faces
     rear = (centroids[:, 2] < lo[2] + 0.25 * length) & (normals[:, 2] < -0.3)
     if int(rear.sum()) < 3:
@@ -3121,6 +3478,10 @@ def delete_output_item(body: dict) -> dict:
         f"{item_id}.orm.png",
         f"{item_id}.emissive.png",
         f"{item_id}.cockpit.png",
+        f"{item_id}.rear.png",
+        f"{item_id}.rear.rgba.png",
+        f"{item_id}.side.png",
+        f"{item_id}.side.rgba.png",
     }
     json_path = OUT / f"{item_id}.json"
     if json_path.is_file():
@@ -3339,6 +3700,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=7861)
     ap.add_argument("--host", default="127.0.0.1")
@@ -3348,3 +3710,6 @@ if __name__ == "__main__":
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        if _SD_PROC is not None:
+            _SD_PROC.terminate()

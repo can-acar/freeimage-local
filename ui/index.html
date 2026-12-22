@@ -1003,6 +1003,7 @@
             <option value="hunyuan2_sf3d">Hunyuan3D-2 Pro (2.6B) + SF3D 2K</option>
             <option value="sf3d">SF3D Fast 3D + PBR (3.75 GB · ~5s)</option>
             <option value="hunyuan_pbr">Hunyuan3D-2mini + Sci-Fi Armor Atlas</option>
+            <option value="trellis2">TRELLIS.2-4B PBR (single image · ~2.5 min)</option>
           </select>
         </div>
         <div class="param-grid">
@@ -1076,6 +1077,10 @@
         <label class="toggle-row">
           <span>Aerospace anatomy guard (front bow / rear engines)</span>
           <input type="checkbox" id="anatomy-guard" checked>
+        </label>
+        <label class="toggle-row">
+          <span>Multi-view sheet (Hunyuan3D-2mv shape from front + rear + side)</span>
+          <input type="checkbox" id="rear-view" checked>
         </label>
       </div>
 
@@ -2187,6 +2192,7 @@
               engine_3d: $('#engine-3d').value,
               seed: '',
               remove_bg: $('#remove-bg').checked,
+              rear_view: $('#rear-view').checked,
             },
             'Re-rendering 3D asset'
           );
@@ -2196,6 +2202,7 @@
             {
               prompt: item.prompt || $('#prompt-input').value.trim(),
               auto_isolate_prompt: $('#auto-isolate').checked,
+              rear_view: $('#rear-view').checked && !['sf3d', 'trellis2'].includes($('#engine-3d').value),
               ship_skeleton: $('#ship-skeleton').value,
               material_regions: getMaterialRegions(),
               steps_3d: Number($('#steps-3d').value),
@@ -2218,6 +2225,7 @@
             steps: Number($('#steps-2d').value),
             seed: '',
             anatomy_guard: $('#anatomy-guard').checked,
+            rear_view: $('#rear-view').checked && !['sf3d', 'trellis2'].includes($('#engine-3d').value),
             ship_skeleton: $('#ship-skeleton').value,
             material_regions: getMaterialRegions(),
           },
@@ -2442,6 +2450,7 @@
           engine_3d: engine3d,
           seed: $('#seed-3d').value.trim(),
           remove_bg: $('#remove-bg').checked,
+          rear_view: $('#rear-view').checked,
           material_regions: getMaterialRegions(),
         };
         if (state.uploadedBase64) {
@@ -2454,6 +2463,8 @@
         const label =
           engine3d === 'sf3d'
             ? 'Running rembg + SF3D 3.75G'
+            : engine3d === 'trellis2'
+              ? 'Running TRELLIS.2-4B PBR'
             : engine3d === 'hunyuan2_sf3d'
               ? 'Running Hunyuan3D-2 Pro (2.6B) + SF3D 2K PBR'
               : engine3d === 'hunyuan_sf3d'
@@ -2466,6 +2477,7 @@
           {
             prompt: $('#prompt-input').value.trim(),
             auto_isolate_prompt: $('#auto-isolate').checked,
+            rear_view: $('#rear-view').checked && !['sf3d', 'trellis2'].includes($('#engine-3d').value),
             ship_skeleton: $('#ship-skeleton').value,
             material_regions: getMaterialRegions(),
             steps_3d: Number($('#steps-3d').value),
@@ -2487,6 +2499,7 @@
             steps: Number($('#steps-2d').value),
             seed: $('#seed-2d').value.trim(),
             anatomy_guard: $('#anatomy-guard').checked,
+            rear_view: $('#rear-view').checked && !['sf3d', 'trellis2'].includes($('#engine-3d').value),
             ship_skeleton: $('#ship-skeleton').value,
             material_regions: getMaterialRegions(),
           },
@@ -2599,6 +2612,7 @@
         engine_3d: $('#engine-3d').value,
         seed: $('#seed-3d').value.trim(),
         remove_bg: $('#remove-bg').checked,
+        rear_view: $('#rear-view').checked,
       };
       if (state.matidHasContent) {
         payload.matid_base64 = matidCanvas.toDataURL('image/png');
