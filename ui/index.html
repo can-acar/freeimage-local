@@ -4,13 +4,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FreeImage × Hunyuan3D Local Studio</title>
+  <title>Drydock</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23080b12'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%2300e5ff'/%3E%3C/svg%3E">
   <script type="importmap">
 {
   "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    "three": "/three/three.module.min.js",
+    "three/addons/": "/three/addons/"
   }
 }
 </script>
@@ -299,35 +299,6 @@
       object-fit: contain;
     }
 
-    .sample-strip {
-      display: grid;
-      grid-template-columns: repeat(5, 1fr);
-      gap: 6px;
-      margin-top: 8px;
-    }
-
-    .sample-thumb {
-      aspect-ratio: 1;
-      border-radius: 7px;
-      overflow: hidden;
-      border: 2px solid transparent;
-      cursor: pointer;
-      background: var(--bg);
-      padding: 0;
-    }
-
-    .sample-thumb.selected {
-      border-color: var(--cyan);
-      box-shadow: 0 0 10px rgba(0, 229, 255, 0.35);
-    }
-
-    .sample-thumb img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      display: block;
-    }
-
     .param-grid {
       display: grid;
       grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -441,11 +412,42 @@
       flex: 1;
       position: relative;
       min-height: 0;
+      overflow: hidden;
     }
 
     #viewport-3d {
       width: 100%;
       height: 100%;
+    }
+
+    #stage-strip {
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      bottom: 12px;
+      display: flex;
+      gap: 6px;
+      pointer-events: none;
+      z-index: 5;
+    }
+
+    #stage-strip button {
+      flex: 1;
+      pointer-events: auto;
+      border: 0;
+      border-radius: 6px;
+      padding: 6px 0;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      background: rgba(148, 163, 184, 0.16);
+      color: var(--muted);
+      cursor: pointer;
+    }
+
+    #stage-strip button.active {
+      background: #f97316;
+      color: #fff;
     }
 
     #viewport-2d {
@@ -877,7 +879,7 @@
   <header>
     <div class="brand">
       <span class="dot"></span>
-      <div>FREEIMAGE <span>×</span> HUNYUAN3D STUDIO</div>
+      <div>DRYDOCK</div>
     </div>
     <div class="status-row">
       <span class="pill active" id="status-device">Device: Detecting...</span>
@@ -978,7 +980,7 @@
       <div id="image-section" class="card">
         <div class="section-label">
           <span>Source Image</span>
-          <span style="font-family:var(--mono);font-size:10px;color:var(--teal);">Click sample or drop</span>
+          <span style="font-family:var(--mono);font-size:10px;color:var(--teal);">Click or drop</span>
         </div>
         <div class="dropzone" id="dropzone">
           <img id="upload-preview" alt="" hidden>
@@ -987,10 +989,6 @@
           </div>
           <input type="file" id="file-input" accept="image/*" hidden>
         </div>
-        <div class="section-label" style="margin-top:10px;">
-          <span>Sample Visuals</span>
-        </div>
-        <div class="sample-strip" id="sample-strip"></div>
       </div>
 
       <div id="mesh-params" class="card">
@@ -1004,6 +1002,7 @@
             <option value="sf3d">SF3D Fast 3D + PBR (3.75 GB · ~5s)</option>
             <option value="hunyuan_pbr">Hunyuan3D-2mini + Sci-Fi Armor Atlas</option>
             <option value="trellis2" selected>TRELLIS.2-4B PBR (single image · ~2.5 min)</option>
+            <option value="blueprint_mv">Blueprint sheet / top view → Hunyuan3D-2mv (Image → 3D only · 30 steps · ~3 min)</option>
           </select>
         </div>
         <div class="param-grid">
@@ -1029,8 +1028,9 @@
             <select id="target-faces">
               <option value="1500">1,500 (Low-Poly)</option>
               <option value="6000">6,000 (Game Ready)</option>
-              <option value="15000" selected>15,000 (High)</option>
+              <option value="15000">15,000 (High)</option>
               <option value="30000">30,000 (Ultra)</option>
+              <option value="60000" selected>60,000 (Detail)</option>
             </select>
           </div>
           <div>
@@ -1041,6 +1041,18 @@
         <label class="toggle-row">
           <span>Remove background (rembg)</span>
           <input type="checkbox" id="remove-bg" checked>
+        </label>
+        <label class="toggle-row" title="TRELLIS.2 only: when the 2D concept came from a ship skeleton, its rough 3D shape steers the first TRELLIS stage">
+          <span>Follow ship skeleton in 3D (TRELLIS)</span>
+          <input type="checkbox" id="skeleton-guide">
+        </label>
+        <label class="toggle-row" title="TRELLIS.2 only, from 30,000 faces up: large ships get clean hull panels, real engines, turrets, hatches and lit windows built in code. Adds about 140,000 faces to the GLB; the OBJ keeps the generated mesh. Ships with a canopy and other objects are left alone">
+          <span>Rebuild hull surface (large ships)</span>
+          <input type="checkbox" id="refit" checked>
+        </label>
+        <label class="toggle-row" title="Needs the hull rebuild above: the whole hull is built in code from the measurements of the generated ship. Works for long wedge-shaped ships; when the result is not close enough to the generated ship, only its surface is rebuilt as before">
+          <span>Build the whole hull in code (wedge ships)</span>
+          <input type="checkbox" id="build-hull" checked>
         </label>
       </div>
 
@@ -1103,6 +1115,7 @@
           <button type="button" class="tool-btn" data-mat="clay">Tripo Clay</button>
           <button type="button" class="tool-btn" data-mat="normal">Normals</button>
           <button type="button" class="tool-btn" data-mat="hologram">Hologram</button>
+          <button type="button" class="tool-btn" data-mat="voxel">Voxel</button>
         </div>
         <div class="tool-group">
           <button type="button" class="tool-btn" id="btn-wireframe">Wireframe</button>
@@ -1114,6 +1127,13 @@
 
       <div class="canvas-wrap">
         <div id="viewport-3d"></div>
+        <div id="stage-strip">
+          <button type="button" data-stage-mat="voxel">01 BLOCKOUT</button>
+          <button type="button" data-stage-mat="clay">02 FORMS</button>
+          <button type="button" data-stage-mat="normal">03 DETAIL</button>
+          <button type="button" data-stage-mat="textured">04 PAINT</button>
+          <button type="button" data-stage-mat="textured" data-stage-final>05 FINAL</button>
+        </div>
         <div id="viewport-2d">
           <div class="inspect-card" id="card-source" hidden>
             <span class="section-label" style="margin:0;width:100%;">
@@ -1215,6 +1235,7 @@
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
     import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
+    import { MeshSurfaceSampler } from 'three/addons/math/MeshSurfaceSampler.js';
 
     const $ = (s) => document.querySelector(s);
 
@@ -1228,12 +1249,10 @@
       autoRotate: true,
       showGrid: true,
       historyFilter: 'all',
-      selectedSample: null,
       uploadedBase64: null,
       activeItem: null,
       historyItems: [],
       presets: [],
-      samples: [],
       matidVisible: true,
       matidBrush: 'hull',
       matidHasContent: false,
@@ -1260,10 +1279,14 @@
     renderer.setSize(container.clientWidth, Math.max(1, container.clientHeight));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.98;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.autoUpdate = false;
     container.appendChild(renderer.domElement);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environmentIntensity = 0.35;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -1271,12 +1294,14 @@
     controls.autoRotate = true;
     controls.autoRotateSpeed = 1.6;
 
-    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.55);
+    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.2);
     scene.add(hemiLight);
-    const ambientLight = new THREE.AmbientLight(0xe2e8f0, 0.25);
+    const ambientLight = new THREE.AmbientLight(0xe2e8f0, 0.05);
     scene.add(ambientLight);
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.55);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 5);
     keyLight.position.set(5, 8, 6);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(4096, 4096);
     scene.add(keyLight);
     const fillLight = new THREE.DirectionalLight(0x94a3b8, 0.45);
     fillLight.position.set(-6, 3, -5);
@@ -1394,6 +1419,11 @@
     }
 
     function createMaterialForMesh(mesh) {
+      if (state.matMode === 'textured' && mesh?.userData?.ownMaterial) {
+        const own = mesh.userData.ownMaterial.clone();
+        own.wireframe = state.wireframe;
+        return own;
+      }
       if (state.matMode === 'textured') {
         const baked = mesh?.userData?.bakedMap || getArmorTexture();
         const bakedNrm = mesh?.userData?.bakedNormalMap || null;
@@ -1544,9 +1574,78 @@
           child.material = createMaterialForMesh(child);
         }
       });
+      showVoxels(state.matMode === 'voxel');
+      castShadows();
+    }
+
+    function castShadows() {
+      modelGroup.traverse((child) => {
+        if (!child.isMesh) return;
+        child.castShadow = !child.material.transparent;
+        child.receiveShadow = true;
+      });
+      const { center, radius } = new THREE.Box3().setFromObject(modelGroup).getBoundingSphere(new THREE.Sphere());
+      if (!(radius > 0)) return;
+      keyLight.position.sub(keyLight.target.position).setLength(radius * 3).add(center);
+      keyLight.target.position.copy(center);
+      keyLight.target.updateMatrixWorld();
+      const { camera: frame, mapSize } = keyLight.shadow;
+      Object.assign(frame, { left: -radius, right: radius, top: radius, bottom: -radius, near: radius, far: radius * 5 });
+      frame.updateProjectionMatrix();
+      keyLight.shadow.normalBias = (3 * radius) / mapSize.x;
+      renderer.shadowMap.needsUpdate = true;
+    }
+
+    let voxelMesh = null;
+
+    function buildVoxels() {
+      modelGroup.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(modelGroup);
+      if (box.isEmpty()) return null;
+      const size = box.getSize(new THREE.Vector3());
+      const cell = Math.max(size.x, size.y, size.z) / 56;
+      const cells = new Map();
+      const p = new THREE.Vector3();
+      modelGroup.traverse((child) => {
+        if (!child.isMesh || !child.geometry?.getAttribute('position')) return;
+        const sampler = new MeshSurfaceSampler(child).build();
+        const count = Math.min(60000, child.geometry.getAttribute('position').count * 4);
+        for (let i = 0; i < count; i++) {
+          sampler.sample(p);
+          child.localToWorld(p);
+          modelGroup.worldToLocal(p);
+          const key = `${Math.floor(p.x / cell)},${Math.floor(p.y / cell)},${Math.floor(p.z / cell)}`;
+          cells.set(key, true);
+        }
+      });
+      const mesh = new THREE.InstancedMesh(
+        new THREE.BoxGeometry(cell * 0.94, cell * 0.94, cell * 0.94),
+        new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.05, roughness: 0.7 }),
+        cells.size
+      );
+      const m = new THREE.Matrix4();
+      let i = 0;
+      for (const key of cells.keys()) {
+        const [x, y, z] = key.split(',').map(Number);
+        mesh.setMatrixAt(i++, m.makeTranslation((x + 0.5) * cell, (y + 0.5) * cell, (z + 0.5) * cell));
+      }
+      mesh.userData.keepMaterial = true;
+      mesh.userData.voxel = true;
+      return mesh;
+    }
+
+    function showVoxels(on) {
+      if (on && !voxelMesh) {
+        voxelMesh = buildVoxels();
+        if (voxelMesh) modelGroup.add(voxelMesh);
+      }
+      modelGroup.children.forEach((c) => {
+        c.visible = c === voxelMesh ? on : !on;
+      });
     }
 
     function clearModel() {
+      voxelMesh = null;
       while (modelGroup.children.length > 0) {
         const obj = modelGroup.children[0];
         modelGroup.remove(obj);
@@ -1610,6 +1709,10 @@
               child.userData.keepMaterial = true;
               return;
             }
+            if (child.isMesh && /^(fittings|windows|nozzle_glow)/.test(child.name || child.parent?.name || '')) {
+              child.userData.ownMaterial = child.material;
+              return;
+            }
             if (child.isMesh && child.geometry) {
               const embeddedMap = child.material?.map || null;
               if (embeddedMap) {
@@ -1661,7 +1764,7 @@
           if (fallbackTextureUrl) {
             let missingMap = false;
             root.traverse((c) => {
-              if (c.isMesh && !c.userData.bakedMap && !c.userData.keepMaterial) missingMap = true;
+              if (c.isMesh && !c.userData.bakedMap && !c.userData.keepMaterial && !c.userData.ownMaterial) missingMap = true;
             });
             if (missingMap) {
               textureLoader.load(fallbackTextureUrl, (tex) => {
@@ -1771,6 +1874,7 @@
       if (!shipRig || !shipRig.root.parent) return;
       if (shipRig.spin) {
         shipRig.spin.quaternion.copy(shipRig.spinBase).multiply(spinTurn.setFromAxisAngle(spinAxis, t * 0.4));
+        renderer.shadowMap.needsUpdate = true;
       }
       shipRig.flames.forEach(({ flame, glow }, i) => {
         const flicker = 0.85 + 0.15 * Math.sin(t * 23 + i * 1.7) + 0.06 * Math.sin(t * 61 + i);
@@ -1795,13 +1899,13 @@
     }
     animate();
 
-    window.addEventListener('resize', () => {
+    new ResizeObserver(() => {
       const w = container.clientWidth;
       const h = Math.max(1, container.clientHeight);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
-    });
+    }).observe(container);
 
     function showError(msg) {
       const box = $('#error-box');
@@ -2066,7 +2170,9 @@
       <span>BOUNDS <b>${(item.extents || []).join('×')}</b></span>
       <span>TIME <b>${item.seconds ?? '—'}s</b></span>
       <span>SEED <b>${item.seed ?? '—'}</b></span>
+      <span>ENGINE <b id="telemetry-engine"></b></span>
     `;
+        $('#telemetry-engine').textContent = item.engine || '—';
       } else {
         setViewMode('2d');
         $('#telemetry-stats').innerHTML = `
@@ -2192,6 +2298,9 @@
               engine_3d: $('#engine-3d').value,
               seed: '',
               remove_bg: $('#remove-bg').checked,
+              skeleton_guide: $('#skeleton-guide').checked,
+              refit: $('#refit').checked,
+              build_hull: $('#build-hull').checked,
               rear_view: $('#rear-view').checked,
             },
             'Re-rendering 3D asset'
@@ -2204,6 +2313,9 @@
               auto_isolate_prompt: $('#auto-isolate').checked,
               rear_view: $('#rear-view').checked && !['sf3d', 'trellis2'].includes($('#engine-3d').value),
               ship_skeleton: $('#ship-skeleton').value,
+              skeleton_guide: $('#skeleton-guide').checked,
+              refit: $('#refit').checked,
+              build_hull: $('#build-hull').checked,
               material_regions: getMaterialRegions(),
               steps_3d: Number($('#steps-3d').value),
               octree_resolution: Number($('#octree-res').value),
@@ -2243,21 +2355,6 @@
       }
     }
 
-    function selectSampleByName(name) {
-      const found = state.samples.find((s) => s.name === name);
-      if (!found) return;
-      state.selectedSample = found;
-      state.uploadedBase64 = null;
-      document.querySelectorAll('.sample-thumb').forEach((x) => {
-        x.classList.toggle('selected', x.dataset.sample === name);
-      });
-      $('#upload-preview').src = found.url;
-      $('#upload-preview').hidden = false;
-      $('#dropzone-text').textContent = `Selected sample: ${found.name}`;
-      const matchedPreset = state.presets.find((p) => p.sample_name === found.name);
-      $('#prompt-input').value = matchedPreset ? matchedPreset.prompt : found.label;
-    }
-
     function renderPresets() {
       const categories = ['All', ...new Set(state.presets.map((p) => p.category))];
       $('#preset-categories').replaceChildren(
@@ -2287,9 +2384,7 @@
           btn.onclick = () => {
             state.activePresetTitle = p.title;
             $('#prompt-input').value = p.prompt;
-            if (p.sample_name) {
-              selectSampleByName(p.sample_name);
-            } else if (state.mode === 'img23d') {
+            if (state.mode === 'img23d' && !state.uploadedBase64) {
               switchMode(p.category === 'Textures' ? 'txt2img' : 'txt23d');
             }
             renderPresets();
@@ -2307,7 +2402,6 @@
       $('#status-hunyuan').classList.toggle('active', data.hunyuan_loaded);
       $('#status-sf3d').classList.toggle('active', Boolean(data.sf3d_loaded));
       state.presets = data.presets || [];
-      state.samples = data.samples || [];
 
       const shipSelect = $('#ogame-ship-select');
       shipSelect.replaceChildren(
@@ -2320,23 +2414,6 @@
       );
 
       renderPresets();
-
-      const sampleStrip = $('#sample-strip');
-      sampleStrip.replaceChildren(
-        ...state.samples.map((s, idx) => {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'sample-thumb';
-          btn.dataset.sample = s.name;
-          btn.title = s.label;
-          btn.innerHTML = `<img src="${s.url}" alt="${s.label}">`;
-          btn.onclick = () => selectSampleByName(s.name);
-          if (idx === 0 && !state.selectedSample && !state.uploadedBase64) {
-            selectSampleByName(s.name);
-          }
-          return btn;
-        })
-      );
     }
 
     function handleFile(file) {
@@ -2344,8 +2421,6 @@
       const reader = new FileReader();
       reader.onload = () => {
         state.uploadedBase64 = reader.result;
-        state.selectedSample = null;
-        document.querySelectorAll('.sample-thumb').forEach((x) => x.classList.remove('selected'));
         $('#upload-preview').src = state.uploadedBase64;
         $('#upload-preview').hidden = false;
         $('#dropzone-text').textContent = `Loaded: ${file.name}`;
@@ -2379,7 +2454,17 @@
       b.addEventListener('click', () => {
         state.matMode = b.dataset.mat;
         document.querySelectorAll('#shader-group button').forEach((x) => x.classList.toggle('active', x === b));
+        document.querySelectorAll('#stage-strip button').forEach((x) => x.classList.toggle('active', x.dataset.stageMat === b.dataset.mat && !x.hasAttribute('data-stage-final')));
         applyMaterialToModel();
+      });
+    });
+
+    document.querySelectorAll('#stage-strip button').forEach((b) => {
+      b.addEventListener('click', () => {
+        document.querySelector(`#shader-group [data-mat="${b.dataset.stageMat}"]`).click();
+        const final = b.hasAttribute('data-stage-final');
+        if (state.autoRotate !== final) $('#btn-rotate').click();
+        document.querySelectorAll('#stage-strip button').forEach((x) => x.classList.toggle('active', x === b));
       });
     });
 
@@ -2450,21 +2535,23 @@
           engine_3d: engine3d,
           seed: $('#seed-3d').value.trim(),
           remove_bg: $('#remove-bg').checked,
+              skeleton_guide: $('#skeleton-guide').checked,
+              refit: $('#refit').checked,
+              build_hull: $('#build-hull').checked,
           rear_view: $('#rear-view').checked,
           material_regions: getMaterialRegions(),
         };
         if (state.uploadedBase64) {
           payload.image_base64 = state.uploadedBase64;
           payload.prompt = $('#prompt-input').value.trim();
-        } else if (state.selectedSample) {
-          payload.sample_name = state.selectedSample.name;
-          payload.prompt = $('#prompt-input').value.trim() || state.selectedSample.label;
         }
         const label =
           engine3d === 'sf3d'
             ? 'Running rembg + SF3D 3.75G'
             : engine3d === 'trellis2'
               ? 'Running TRELLIS.2-4B PBR'
+            : engine3d === 'blueprint_mv'
+              ? 'Running Hunyuan3D-2mv on the blueprint top view (30 steps)'
             : engine3d === 'hunyuan2_sf3d'
               ? 'Running Hunyuan3D-2 Pro (2.6B) + SF3D 2K PBR'
               : engine3d === 'hunyuan_sf3d'
@@ -2479,6 +2566,9 @@
             auto_isolate_prompt: $('#auto-isolate').checked,
             rear_view: $('#rear-view').checked && !['sf3d', 'trellis2'].includes($('#engine-3d').value),
             ship_skeleton: $('#ship-skeleton').value,
+            skeleton_guide: $('#skeleton-guide').checked,
+            refit: $('#refit').checked,
+              build_hull: $('#build-hull').checked,
             material_regions: getMaterialRegions(),
             steps_3d: Number($('#steps-3d').value),
             octree_resolution: Number($('#octree-res').value),
@@ -2612,6 +2702,9 @@
         engine_3d: $('#engine-3d').value,
         seed: $('#seed-3d').value.trim(),
         remove_bg: $('#remove-bg').checked,
+              skeleton_guide: $('#skeleton-guide').checked,
+              refit: $('#refit').checked,
+              build_hull: $('#build-hull').checked,
         rear_view: $('#rear-view').checked,
       };
       if (state.matidHasContent) {
