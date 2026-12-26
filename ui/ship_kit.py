@@ -60,6 +60,17 @@ def frame_at(x: float, y: float, z: float, roll: float = 0.0, yaw: float = 0.0, 
     return out
 
 
+def shaped_radius(x: np.ndarray, y: np.ndarray, square: bool) -> np.ndarray:
+    return (np.abs(x) ** 8 + np.abs(y) ** 8) ** 0.125 if square else np.hypot(x, y)
+
+
+def squared(points: np.ndarray) -> np.ndarray:
+    points = np.array(points, float)
+    x, y = points[:, 0], points[:, 1]
+    points[:, :2] *= (np.hypot(x, y) / np.maximum(shaped_radius(x, y, True), 1e-12))[:, None]
+    return points
+
+
 class Kit:
     def __init__(self):
         self.points: list[np.ndarray] = []
@@ -83,6 +94,12 @@ class Kit:
         self.faces.append(faces + self.count)
         self.finishes.append((finish, len(faces)))
         self.count += len(points)
+
+    def merge(self, other: "Kit", square: bool):
+        start = 0
+        for points, faces, (finish, _) in zip(other.points, other.faces, other.finishes):
+            self.add(squared(points) if square else points, faces - start, finish)
+            start += len(points)
 
     def loft(self, rings, finish: Finish, cap_start: bool = True, cap_end: bool = True, outward: bool = True):
         rings = np.asarray(rings, float)
@@ -174,7 +191,14 @@ def build_turret(kit: Kit, size: float, drop: float = 0.0):
             kit.block(0.22, 0.12, 0.4, FRAME, 0.03)
 
 
-def build_nozzle(kit: Kit, radius: float, length: float, glow: Kit, armour: Finish = ARMOUR):
+def build_nozzle(kit: Kit, radius: float, length: float, glow: Kit, armour: Finish = ARMOUR, square: bool = False):
+    if square:
+        round_kit, round_glow = Kit(), Kit()
+        build_nozzle(round_kit, radius, length, round_glow, armour)
+        kit.merge(round_kit, True)
+        with glow.at(np.linalg.inv(glow.matrix) @ kit.matrix):
+            glow.merge(round_glow, True)
+        return
     r = radius
     seg = 44 if r > 0.05 else 28
     bands = max(2, round(length / (r * 1.1)))

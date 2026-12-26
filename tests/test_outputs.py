@@ -791,6 +791,25 @@ class GlassCanopyTest(unittest.TestCase):
             self.assertNotEqual(cls[200, 150], serve.GLASS_MATID, paint)
             self.assertNotEqual(cls[160, 230], serve.GLASS_MATID, paint)
 
+    def test_a_long_muted_blue_stripe_is_paint_while_a_short_patch_of_that_colour_is_glass(self):
+        from PIL import ImageDraw
+
+        img = Image.new("RGB", (400, 400), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([40, 120, 360, 280], fill=(225, 226, 228))
+        draw.rectangle([50, 255, 350, 267], fill=(90, 125, 165))
+        draw.ellipse([90, 150, 170, 210], fill=(90, 125, 165))
+        cls = serve.decode_material_id_image(serve.generate_material_id_map(img))
+        self.assertNotEqual(cls[261, 200], serve.GLASS_MATID)
+        self.assertEqual(cls[180, 130], serve.GLASS_MATID)
+
+        slender = Image.new("RGB", (800, 200), (255, 255, 255))
+        draw = ImageDraw.Draw(slender)
+        draw.rectangle([50, 55, 750, 145], fill=(225, 226, 228))
+        draw.ellipse([300, 82, 485, 118], fill=(90, 125, 165))
+        cls = serve.decode_material_id_image(serve.generate_material_id_map(slender))
+        self.assertEqual(cls[100, 390], serve.GLASS_MATID)
+
     def test_every_lid_of_a_two_window_ship_faces_its_own_window(self):
         import numpy as np
         import trimesh
@@ -1421,7 +1440,7 @@ def inside_showing(scene, hull_faces):
 
 
 class ShipRefitTest(unittest.TestCase):
-    def ship(self, nozzles=(-0.3, 0.3), height=0.5, detail=0.12, width=1.1, wing=0.0, bridge=False, fin=0.0):
+    def ship(self, nozzles=(-0.3, 0.3), height=0.5, detail=0.12, width=1.1, wing=0.0, bridge=False, fin=0.0, square=False):
         import numpy as np
         import trimesh
 
@@ -1433,7 +1452,7 @@ class ShipRefitTest(unittest.TestCase):
         if bridge:
             parts.append(trimesh.creation.box(extents=[0.3, 0.3, 1.2]).subdivide_to_size(detail).apply_translation([0, height / 2 + 0.1, -0.6]))
         for x in nozzles:
-            barrel = trimesh.creation.cylinder(radius=0.17, height=0.6, sections=48).subdivide_to_size(0.12)
+            barrel = (trimesh.creation.box(extents=[0.34, 0.34, 0.6]) if square else trimesh.creation.cylinder(radius=0.17, height=0.6, sections=48)).subdivide_to_size(0.12)
             barrel.apply_translation([x, 0.0, -1.5])
             parts.append(barrel)
         hull = trimesh.util.concatenate(parts)
@@ -1597,6 +1616,106 @@ class ShipRefitTest(unittest.TestCase):
                 self.assertEqual((OUT_DIR / f"{meta['id']}.raw.glb").is_file(), want)
                 serve.delete_output_item({"id": meta["id"]})
 
+    def test_a_shaded_hull_side_read_as_glass_does_not_stop_the_rebuild_but_a_canopy_does(self):
+        import numpy as np
+        import ship_refit
+        import trimesh
+
+        mesh = self.ship().geometry["hull"]
+        Image.open(blank_rgba()).save(OUT_DIR / "shade-source.png")
+        body = {"source_url": "/outputs/shade-source.png", "engine_3d": "trellis2", "remove_bg": False, "seed": 5, "target_faces": 60000}
+        middle, up = mesh.triangles_center, mesh.face_normals[:, 1] > 0.5
+        nose = np.abs(middle[:, 2] - 1.2) < 0.15
+        for case, glass, want in (
+            ("shade", up & (np.abs(middle[:, 0]) > 0.15), True),
+            ("shade with a small patch across the nose", up & ((middle[:, 0] > 0.02) & (middle[:, 2] < 0.8) | (np.abs(middle[:, 0]) < 0.2) & nose), True),
+            ("canopy", up & (np.abs(middle[:, 0]) < 0.15), False),
+        ):
+            glazed = mesh.copy()
+            glazed.metadata["glass_part"] = glass
+            self.assertGreater(mesh.area_faces[glass].sum(), ship_refit.CANOPY_SHARE * mesh.area)
+            with self.subTest(case), mock.patch.object(ship_refit, "TEXTURE_SIZE", 256), mock.patch.object(serve, "unload_models"), mock.patch.object(serve, "generate_trellis2_mesh", lambda *a: (glazed, Image.new("RGB", (8, 8)))):
+                meta = serve.generate_3d_mesh(body)
+                self.assertEqual(meta["engine"].endswith("+ refit"), want, meta["engine"])
+                self.assertEqual("glass" in trimesh.load(OUT_DIR / f"{meta['id']}.glb").geometry, not want)
+                serve.delete_output_item({"id": meta["id"]})
+        glazed = mesh.copy()
+        glazed.metadata["glass_part"] = up & (np.abs(middle[:, 0]) > 0.15)
+        with self.subTest("refused"), mock.patch.object(serve, "refit_ship", side_effect=ValueError("no")), mock.patch.object(serve, "unload_models"), mock.patch.object(serve, "generate_trellis2_mesh", lambda *a: (glazed, Image.new("RGB", (8, 8)))):
+            meta = serve.generate_3d_mesh(body)
+            self.assertIn("glass", trimesh.load(OUT_DIR / f"{meta['id']}.glb").geometry)
+            serve.delete_output_item({"id": meta["id"]})
+
+    def test_square_engines_are_recognised_and_get_square_nozzles_while_round_ones_stay_round(self):
+        import numpy as np
+        import ship_builder
+        import ship_refit
+
+        for square in (False, True):
+            with self.subTest(square=square):
+                ship = ship_refit.read_ship(self.ship(bridge=True, detail=0.05, square=square))
+                self.assertEqual([e[5] for e in ship.engines], [square, square])
+                for x, y, r, *_ in ship.engines:
+                    self.assertAlmostEqual(abs(x), 0.3, delta=0.02)
+                    self.assertAlmostEqual(r, 0.17, delta=0.02)
+                kit, shell = ship_refit.Kit(), ship_refit.Kit()
+                ship_refit.build_nozzle(kit, 0.17, 0.6, ship_refit.Kit(), square=square)
+                lines = ship_builder.measured_lines(ship.vertices, ship.faces, ship.engines)
+                ship_builder.fit_engines(shell, lines, [(0.0, 0.0, 0.17, 0.0, 0.6, square)], np.array([0.5, 0.2, 0.2]), 0.4)
+                for part in (kit, shell):
+                    out = np.abs(part.mesh()[0][:, :2]) / 0.17
+                    self.assertLess(out.max(), 1.35)
+                    self.assertEqual(bool(np.linalg.norm(out, axis=1).max() > 1.3), square)
+
+    def test_orientation_and_engines_hold_when_round_and_square_shapes_are_mixed(self):
+        import numpy as np
+        import ship_refit
+        import trimesh
+
+        def hull(rounds, squares, width=0.7):
+            parts = [trimesh.creation.box(extents=[width, 0.4, 2.6])]
+            parts += [trimesh.creation.cylinder(radius=r, height=0.6, sections=48).apply_translation([x, 0.0, z]) for x, r, z in rounds]
+            parts += [trimesh.creation.box(extents=[2 * r, 2 * r, 0.6]).apply_translation([x, 0.0, z]) for x, r, z in squares]
+            ship = trimesh.util.concatenate(parts).subdivide_to_size(0.1)
+            ship.visual = trimesh.visual.TextureVisuals(uv=np.zeros((len(ship.vertices), 2)))
+            return ship
+
+        stern, bow, back = -1.4, 1.4, np.diag([-1.0, 1.0, -1.0, 1.0])
+        for case, ship in (
+            ("small pods", hull([(0, 0.17, stern)], [(-0.25, 0.12, bow), (0.25, 0.12, bow)])),
+            ("large pods", hull([(0, 0.12, stern)], [(-0.25, 0.14, bow), (0.25, 0.14, bow)])),
+            ("large pods, twin engines", hull([(-0.2, 0.11, stern), (0.2, 0.11, stern)], [(-0.2, 0.17, bow), (0.2, 0.17, bow)], 0.8)),
+            ("square engines, round guns", hull([(-0.2, 0.08, bow), (0.2, 0.08, bow)], [(-0.2, 0.13, stern), (0.2, 0.13, stern)])),
+        ):
+            with self.subTest(case):
+                self.assertGreater(ship_refit.straightened(ship)[2, 2], 0)
+        with self.subTest("backwards"):
+            self.assertLess(ship_refit.straightened(hull([], [(-0.2, 0.13, stern), (0.2, 0.13, stern)]).apply_transform(back))[2, 2], 0)
+        podded = hull([(-0.25, 0.12, stern), (0.25, 0.12, stern)], [(-0.65, 0.17, stern), (0.65, 0.17, stern)])
+        self.assertEqual([(round(abs(e[0]), 2), e[5]) for e in ship_refit.find_engines(podded.vertices, podded.faces)], [(0.25, False), (0.25, False)])
+        boxy = hull([(-0.4, 0.15, stern), (0.4, 0.15, stern)], [(-0.4, 0.17, stern), (0.4, 0.17, stern)])
+        rounds, squares = ship_refit.engine_rims(boxy.vertices, boxy.faces)
+        self.assertEqual((len(rounds), len(squares)), (2, 2))
+        self.assertEqual([e[5] for e in ship_refit.find_engines(boxy.vertices, boxy.faces)], [True, True])
+        mixed = hull([(0, 0.12, stern)], [(-0.4, 0.15, stern), (0.4, 0.15, stern)])
+        self.assertEqual(sorted((round(e[0], 1), e[5]) for e in ship_refit.find_engines(mixed.vertices, mixed.faces)), [(-0.4, True), (0.0, False), (0.4, True)])
+
+    def test_a_bridge_that_rises_slowly_is_found_but_an_even_slope_is_not_a_bridge(self):
+        import numpy as np
+        import ship_builder
+        import ship_refit
+
+        def shaped(rise):
+            ship = ship_refit.read_ship(self.ship(detail=0.05))
+            top = ship.vertices[:, 1] > 0.2
+            ship.vertices[top, 1] += rise(ship.vertices[top, 2])
+            return ship_builder.measured_lines(ship.vertices, ship.faces, ship.engines)
+
+        self.assertAlmostEqual(shaped(lambda z: np.interp(z, [-0.4, 0.2], [0.09, 0.0])).bridge, -0.1, delta=0.25)
+        for deck in (([-1.5, 1.5], [0.45, 0.0]), ([-0.62, -0.58, 1.5], [0.003, 0.0, 0.25])):
+            with self.subTest(deck=deck), self.assertRaisesRegex(ValueError, "no raised bridge"):
+                shaped(lambda z: np.interp(z, *deck))
+
     def test_ribs_across_the_stern_are_not_taken_for_engines(self):
         import numpy as np
         import ship_refit
@@ -1611,7 +1730,7 @@ class ShipRefitTest(unittest.TestCase):
             engines = ship_refit.find_engines(hull.vertices, hull.faces)
         self.assertLess(circles[0], 5000)
         self.assertEqual(len(engines), 2)
-        for x, y, r, _, _ in engines:
+        for x, y, r, *_ in engines:
             self.assertAlmostEqual(abs(x), 0.35, delta=0.02)
             self.assertAlmostEqual(y, 0.25, delta=0.02)
             self.assertAlmostEqual(r, 0.17, delta=0.02)
@@ -1708,7 +1827,7 @@ class ShipRefitTest(unittest.TestCase):
             _, feet, closed = call.args
             self.assertGreater(closed.sum(), 20)
             self.assertLess(away(feet[closed]), 0.012)
-            for x, y, r, _, front in engines:
+            for x, y, r, _, front, _ in engines:
                 self.assertFalse((closed & (np.hypot(feet[:, 0] - x, feet[:, 1] - y) < r) & (feet[:, 2] < front)).any())
             for low, high, z in ladders:
                 self.assertFalse((closed & (np.linalg.norm(feet - [*high, z], axis=1) < 0.012)).any())
@@ -1860,13 +1979,13 @@ class ShipRefitTest(unittest.TestCase):
         import trimesh
         import ship_refit
 
-        for r in (0.2, 0.03):
-            with self.subTest(r):
-                barrel = trimesh.creation.cylinder(radius=r, height=1.0, sections=48).subdivide_to_size(0.2)
+        for r, square in ((0.2, False), (0.03, False), (0.2, True)):
+            with self.subTest(r=r, square=square):
+                barrel = (trimesh.creation.box(extents=[2 * r, 2 * r, 1.0]) if square else trimesh.creation.cylinder(radius=r, height=1.0, sections=48)).subdivide_to_size(0.2)
                 hull = trimesh.creation.box(extents=[1.5, 1.5, 3.0], transform=trimesh.transformations.translation_matrix([0, 1.2, 0]))
                 triangles = trimesh.util.concatenate([barrel, hull]).triangles
-                self.assertAlmostEqual(ship_refit.barrel_end(triangles, 0.0, 0.0, r, 0.5 - 0.6 * r), 0.5, delta=0.25 * r)
-                self.assertEqual(ship_refit.barrel_end(triangles, 0.0, 0.0, r, 0.0), 0.0)
+                self.assertAlmostEqual(ship_refit.barrel_end(triangles, 0.0, 0.0, r, 0.5 - 0.6 * r, square), 0.5, delta=0.25 * r)
+                self.assertEqual(ship_refit.barrel_end(triangles, 0.0, 0.0, r, 0.0, square), 0.0)
 
     def test_one_large_triangle_over_a_small_engine_is_cut_too(self):
         import numpy as np

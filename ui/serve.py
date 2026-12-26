@@ -2324,6 +2324,9 @@ def apply_region_material_prompt(prompt: str, regions: dict | None) -> str:
     return f"{prompt}, {', '.join(parts)}"[:2000]
 
 
+LONGEST_CANOPY, THINNEST_CANOPY = 0.7, 0.06
+
+
 def tinted_glass_blobs(tinted: np.ndarray, fg: np.ndarray, sat: np.ndarray, rgb: np.ndarray) -> np.ndarray:
     # shortcut: blue blobs over 15% of the ship are taken as painted hull, so a huge tinted canopy stays hull
     # glass reads as a muted tint or a dark teal tint; vivid bright blue blobs are engine glows, navy and royal blue are paint
@@ -2332,7 +2335,8 @@ def tinted_glass_blobs(tinted: np.ndarray, fg: np.ndarray, sat: np.ndarray, rgb:
         return np.zeros_like(tinted)
     sizes = np.bincount(labels.ravel())[1:]
     area = float(fg.sum())
-    sized = np.flatnonzero((sizes >= 0.01 * area) & (sizes <= 0.15 * area)) + 1
+    spans = np.array([np.hypot(*(s.stop - s.start for s in box)) for box in find_objects(labels)])
+    sized = np.flatnonzero((sizes >= 0.01 * area) & (sizes <= 0.15 * area) & ((spans < LONGEST_CANOPY * np.sqrt(area)) | (sizes > THINNEST_CANOPY * spans**2))) + 1
     def reads_as_glass(blob: np.ndarray) -> bool:
         blob_sat = np.median(sat[blob])
         blob_val = np.median(rgb[blob].max(axis=1))
@@ -2961,6 +2965,16 @@ def top_view_texture(vertices: np.ndarray, top_rgba: Image.Image) -> tuple[np.nd
 DETAILED_FACES = 30_000
 
 
+def studio_parts(mesh: trimesh.Trimesh) -> trimesh.Scene:
+    parts = ship_parts_for_glb(mesh)
+    parts = parts if isinstance(parts, trimesh.Scene) else trimesh.Scene(parts)
+    try:
+        add_studio_engine_anchors(parts)
+    except Exception as exc:
+        print(f"Engine anchors skipped: {exc}")
+    return parts
+
+
 def refit_large_ship(parts: trimesh.Scene, seed: int, raw_path: Path, build_hull: bool = False) -> tuple[trimesh.Scene, str]:
     refitted, note = None, " + refit"
     if build_hull:
@@ -3186,16 +3200,19 @@ def generate_3d_mesh(body: dict) -> dict:
             spin_status = out_mesh.metadata.pop("spin_status", None)
             texture_stats = out_mesh.metadata.pop("texture_stats", None)
             out_mesh.metadata["cockpit_wall"] = cockpit_wall_for(source_image_url)
-            parts = ship_parts_for_glb(out_mesh)
-            parts = parts if isinstance(parts, trimesh.Scene) else trimesh.Scene(parts)
-            try:
-                add_studio_engine_anchors(parts)
-            except Exception as exc:
-                print(f"Engine anchors skipped: {exc}")
-            if engine_3d == "trellis2" and body.get("refit", True) and target_faces >= DETAILED_FACES:
+            rebuilds = engine_3d == "trellis2" and body.get("refit", True) and target_faces >= DETAILED_FACES
+            shaded, as_generated = rebuilds and glass_is_a_shadow(out_mesh), dict(out_mesh.metadata)
+            if shaded:
+                del out_mesh.metadata["glass_part"]
+                print("Glass off the centreline taken as a shaded hull side")
+            parts = studio_parts(out_mesh)
+            if rebuilds:
                 parts, refit_note = refit_large_ship(parts, seed, OUT / f"{item_id}.raw.glb", bool(body.get("build_hull", False)))
                 engine_label += refit_note
             refitted = "fittings_0" in parts.geometry
+            if shaded and not refitted:
+                out_mesh.metadata.update(as_generated)
+                parts = studio_parts(out_mesh)
             parts.export(str(OUT / glb_name), file_type="glb", extension_webp=refitted)
             out_mesh.export(str(OUT / obj_name), file_type="obj")
             shown = list(parts.geometry.values()) if refitted else [out_mesh]
@@ -3766,6 +3783,19 @@ def cockpit_interior(centre: np.ndarray, normal: np.ndarray, radius: float, dept
         ("cockpit", solid(seats + console, frame, unit, [40, 44, 52, 255])),
         ("cockpit_screens", solid(screens, frame, unit, [10, 30, 40, 255], [0.25, 0.85, 1.0])),
     ]
+
+
+def glass_is_a_shadow(mesh: trimesh.Trimesh) -> bool:
+    # shortcut: a canopy spreads to both sides of the centreline and a shaded hull side stays on one, so twin cockpit pods turn opaque; tell them apart by colour if such a ship shows up
+    glass = mesh.metadata.get("glass_part")
+    if glass is None or not glass.any():
+        return False
+    _, welded = np.unique(np.round(mesh.vertices, 5), axis=0, return_inverse=True)
+    patch = trimesh.graph.connected_component_labels(trimesh.graph.face_adjacency(faces=welded.reshape(-1)[mesh.faces[glass]]), node_count=int(glass.sum()))
+    area, right = mesh.area_faces[glass], mesh.triangles_center[glass, 0] > (mesh.bounds[0, 0] + mesh.bounds[1, 0]) / 2
+    whole, on_right = np.bincount(patch, area), np.bincount(patch, area * right)
+    canopy = np.minimum(on_right, whole - on_right) > 0.25 * whole
+    return float(whole[canopy].sum()) < 0.5 * float(area.sum())
 
 
 def ship_parts_for_glb(mesh: trimesh.Trimesh) -> trimesh.Trimesh | trimesh.Scene:

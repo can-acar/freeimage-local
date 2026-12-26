@@ -13,11 +13,13 @@ from PIL import Image
 from scipy import ndimage, stats
 from skimage.measure import marching_cubes
 
-from ship_kit import ARMOUR, FRAME, GUNMETAL, LAMP, MID, STEEL, Finish, Kit, build_antenna, build_hatch, build_nozzle, build_turret, corner_normals
+from ship_kit import ARMOUR, FRAME, GUNMETAL, LAMP, MID, STEEL, Finish, Kit, build_antenna, build_hatch, build_nozzle, build_turret, corner_normals, shaped_radius, squared
 
 SHEET_PIXELS = 1100
 TEXTURE_SIZE = 4096
 CANOPY_SHARE = 0.01
+LEAST_RIM = 0.5
+FACED = math.cos(math.radians(20))
 MACHINERY = np.array([0.25, 0.265, 0.29])
 PALE_HULL = 0.56
 MOST_INKED, MOST_CIRCLES = 0.55, 4000
@@ -294,22 +296,58 @@ def ribbed(line: np.ndarray, reach: float) -> np.ndarray:
     return cv2.blur(near, (2 * int(reach) + 1,) * 2, borderType=cv2.BORDER_CONSTANT) > MOST_INKED
 
 
-def find_engines(vertices: np.ndarray, faces: np.ndarray, cell: float = 0.004) -> list[tuple[float, float, float, float, float]]:
+def engine_rims(vertices: np.ndarray, faces: np.ndarray, cell: float = 0.004) -> tuple[list, list]:
     lo, hi = vertices.min(axis=0), vertices.max(axis=0)
     length = hi[2] - lo[2]
-    slices = lo[2] + length * np.arange(0.01, 0.26, 0.01)
-    angles = np.linspace(0, 2 * np.pi, 72, endpoint=False)
-    seen = []
-    for z in slices:
+    sections = []
+    for z in lo[2] + length * np.arange(0.01, 0.26, 0.01):
         line, corner = tail_section(vertices, faces, z, cell)
         line &= ~ribbed(line, 0.062 * length / 3.6 / cell)
-        if not line.any():
-            continue
-        gap = ndimage.distance_transform_edt(~line).astype(np.float32)
+        if line.any():
+            sections.append((z, corner, ndimage.distance_transform_edt(~line).astype(np.float32)))
+    return engines_shaped(sections, lo[2], length, cell, False), engines_shaped(sections, lo[2], length, cell, True)
+
+
+def rim_share(vertices: np.ndarray, faces: np.ndarray, engine: tuple) -> float:
+    x, y, r, back, front, square = engine
+    triangles, shares = vertices[faces], []
+    for side in (x, -x):
+        near = triangles[around_engine(triangles, side, y, r, front)]
+        mesh = trimesh.Trimesh(near.reshape(-1, 3), np.arange(3 * len(near)).reshape(-1, 3), process=False)
+        points, on = trimesh.sample.sample_surface(mesh, 60_000, seed=0)
+        out, normals = points[:, :2] - [side, y], mesh.face_normals[on][:, :2]
+        reach, slant, outward = np.linalg.norm(out, axis=1), np.linalg.norm(normals, axis=1), np.einsum("ij,ij->i", normals, out)
+        faced = (np.abs(normals).max(axis=1) > FACED * slant) & (outward > 0.5 * reach) if square else outward > FACED * reach * slant
+        on_rim = faced & (slant > 0.85) & (np.abs(shaped_radius(out[:, 0], out[:, 1], square) / r - 1) < 0.12) & (points[:, 2] > back) & (points[:, 2] < front)
+        sector = ((np.arctan2(out[on_rim, 1], out[on_rim, 0]) / np.pi + 1) * 18).astype(int) % 36
+        slab = ((points[on_rim, 2] - back) / (front - back) * 8).astype(int)
+        shares.append(len(np.unique(sector + 36 * slab)) / (36 * 8))
+    return float(np.mean(shares))
+
+
+def find_engines(vertices: np.ndarray, faces: np.ndarray) -> list[tuple[float, float, float, float, float, bool]]:
+    rounds, squares = engine_rims(vertices, faces)
+    ring, box = (max((e for e in engines if e[0]), key=lambda e: e[2], default=None) for engines in (rounds, squares))
+    if box is None or ring is not None and max(abs(abs(ring[0]) - abs(box[0])), abs(ring[1] - box[1])) > 0.5 * box[2]:
+        return rounds
+    as_ring, as_box = (rim_share(vertices, faces, e) if e else 0.0 for e in (ring, box))
+    print(f"engine shape: round {as_ring:.2f}, square {as_box:.2f}")
+    if as_box < max(LEAST_RIM, as_ring - 0.02):
+        return rounds
+    squares = [e for e in squares if rim_share(vertices, faces, e) >= LEAST_RIM]
+    return squares + [e for e in rounds if all(max(abs(e[0] - q[0]), abs(e[1] - q[1])) > 0.9 * (e[2] + q[2]) for q in squares)]
+
+
+def engines_shaped(sections: list, tail: float, length: float, cell: float, square: bool) -> list[tuple[float, float, float, float, float, bool]]:
+    angles = np.linspace(0, 2 * np.pi, 72, endpoint=False)
+    outline = np.stack([np.sin(angles), np.cos(angles)], axis=1)
+    outline = (squared(outline) if square else outline).T
+    seen = []
+    for z, corner, gap in sections:
         for radius in np.arange(0.03, 0.26, 0.004) * length / 3.6:
             r = radius / cell
             ring = np.zeros((2 * int(r + 3) + 1,) * 2, np.float32)
-            at = np.round(int(r + 3) + r * np.stack([np.sin(angles), np.cos(angles)])).astype(int)
+            at = np.round(int(r + 3) + r * outline).astype(int)
             np.add.at(ring, (at[0], at[1]), 1 / len(angles))
             cover = cv2.filter2D((gap <= max(1.5, 0.07 * r)).astype(np.float32), -1, ring, borderType=cv2.BORDER_CONSTANT)
             peak = (cover == ndimage.maximum_filter(cover, size=int(r) | 1)) & (cover > 0.8)
@@ -326,7 +364,7 @@ def find_engines(vertices: np.ndarray, faces: np.ndarray, cell: float = 0.004) -
         p = pool[support.argmax()]
         same = (np.hypot(pool[:, 0] - p[0], pool[:, 1] - p[1]) < 0.3 * p[2]) & (abs(pool[:, 2] - p[2]) < 0.22 * p[2])
         depths = pool[same, 3]
-        if len(np.unique(depths)) >= 4 and depths.min() < lo[2] + 0.12 * length:
+        if len(np.unique(depths)) >= 4 and depths.min() < tail + 0.12 * length:
             found.append((*np.median(pool[same, :3], axis=0), depths.min(), depths.max()))
         pool = pool[np.hypot(pool[:, 0] - p[0], pool[:, 1] - p[1]) > 0.8 * (pool[:, 2] + p[2])]
     engines = []
@@ -335,7 +373,7 @@ def find_engines(vertices: np.ndarray, faces: np.ndarray, cell: float = 0.004) -
         if i in used:
             continue
         if abs(x) < 0.35 * r:
-            engines.append((0.0, y, r, back, front))
+            engines.append((0.0, y, r, back, front, square))
             continue
         twin = next((j for j, q in enumerate(found) if j not in used and j != i and math.hypot(q[0] + x, q[1] - y) < 0.6 * r and abs(q[2] - r) < 0.35 * r), None)
         if twin is None:
@@ -343,7 +381,7 @@ def find_engines(vertices: np.ndarray, faces: np.ndarray, cell: float = 0.004) -
         used.add(twin)
         x, y, r = (abs(x) + abs(found[twin][0])) / 2, (y + found[twin][1]) / 2, (r + found[twin][2]) / 2
         back, front = min(back, found[twin][3]), max(front, found[twin][4])
-        engines += [(x, y, r, back, front), (-x, y, r, back, front)]
+        engines += [(x, y, r, back, front, square), (-x, y, r, back, front, square)]
     return engines
 
 
@@ -783,7 +821,7 @@ def add_windows(lamps: Kit, views: dict[str, View], taken: Taken, random, floor:
                 if not view.hit[r, c] or bumps[r, c] > 0.005 * k or -view.normal[r, c] @ view.forward < 0.6:
                     continue
                 point, normal = view.point[r, c], view.normal[r, c]
-                if any(math.hypot(point[0] - e[0], point[1] - e[1]) < 1.3 * e[2] and point[2] < e[4] + 0.1 for e in engines) or taken(point, 0.0):
+                if any(shaped_radius(point[0] - e[0], point[1] - e[1], e[5]) < 1.3 * e[2] and point[2] < e[4] + 0.1 for e in engines) or taken(point, 0.0):
                     continue
                 lit = math.sin(row * 90) * 0.5 + math.sin(u * 23 + row * 140) * 0.7 + random.normal(0, 0.45)
                 if lit < 0.1:
@@ -947,8 +985,8 @@ def wrapped_hull(raw: RawSkin, engines: list, cell: float = 0.008) -> tuple[np.n
         solid[..., part] |= ndimage.distance_transform_edt(outside[..., part] < gap) * cell > gap
     bulk = np.argwhere(ndimage.binary_erosion(solid).any(axis=2)) * cell
     tubes, beside = np.full(solid.shape, np.inf, np.float32), np.zeros(solid.shape, bool)
-    for cx, cy, r, back, front in engines:
-        reach = np.hypot(x[:, None] - cx, y[None] - cy)[..., None]
+    for cx, cy, r, back, front, square in engines:
+        reach = shaped_radius(x[:, None] - cx, y[None] - cy, square)[..., None]
         tubes = np.minimum(tubes, np.maximum(reach - 1.2 * r, z - front - 0.6 * r))
         beside |= (reach < 1.9 * r) & (z < front + r)
     solid &= tubes > 0
@@ -972,8 +1010,8 @@ def wrapped_hull(raw: RawSkin, engines: list, cell: float = 0.008) -> tuple[np.n
     away, near = raw.nearest(points)
     shift = np.einsum("ij,ij->i", raw.points[near] - points, normals)
     shift[(away > 2 * cell) | (np.einsum("ij,ij->i", raw.normals[near], normals) < 0.4) | (raw.crumple(points) > 0.2)] = 0
-    for cx, cy, r, back, front in engines:
-        shift[(np.hypot(points[:, 0] - cx, points[:, 1] - cy) < 1.3 * r) & (points[:, 2] < front + 0.7 * r)] = 0
+    for cx, cy, r, back, front, square in engines:
+        shift[(shaped_radius(points[:, 0] - cx, points[:, 1] - cy, square) < 1.3 * r) & (points[:, 2] < front + 0.7 * r)] = 0
     a, b = skin.edges_unique.T
     uses = np.bincount(a, minlength=len(points)) + np.bincount(b, minlength=len(points))
     for _ in range(3):
@@ -982,7 +1020,7 @@ def wrapped_hull(raw: RawSkin, engines: list, cell: float = 0.008) -> tuple[np.n
     slim.setMesh(points + shift[:, None] * normals, faces)
     slim.simplify_mesh(target_count=55_000, aggressiveness=4, preserve_border=True, verbose=False)
     points, faces, _ = slim.getMesh()
-    covered = np.concatenate([points[:, :2], *([[cx - 1.2 * r, cy - 1.2 * r], [cx + 1.2 * r, cy + 1.2 * r]] for cx, cy, r, _, _ in engines)])
+    covered = np.concatenate([points[:, :2], *([[cx - 1.2 * r, cy - 1.2 * r], [cx + 1.2 * r, cy + 1.2 * r]] for cx, cy, r, *_ in engines)])
     if (np.ptp(covered, axis=0) < 0.9 * np.ptp(bulk, axis=0)).any():
         raise ValueError("the new hull lost a wing or another large part")
     return flatten_ripples(points, faces), faces
@@ -1004,7 +1042,7 @@ def around_engine(triangles: np.ndarray, x: float, y: float, r: float, front: fl
     return (lo[:, 0] < x + 1.6 * r) & (hi[:, 0] > x - 1.6 * r) & (lo[:, 1] < y + 1.6 * r) & (hi[:, 1] > y - 1.6 * r) & (lo[:, 2] < front + r)
 
 
-def barrel_end(triangles: np.ndarray, x: float, y: float, r: float, front: float) -> float:
+def barrel_end(triangles: np.ndarray, x: float, y: float, r: float, front: float, square: bool) -> float:
     near = around_engine(triangles, x, y, r, front) & (triangles[..., 2].max(axis=1) > front - 0.2 * r)
     if not near.any():
         return front
@@ -1012,7 +1050,7 @@ def barrel_end(triangles: np.ndarray, x: float, y: float, r: float, front: float
     points, on = trimesh.sample.sample_surface(mesh, 60_000, seed=0)
     out = points[:, :2] - [x, y]
     reach = np.linalg.norm(out, axis=1)
-    skin = (abs(reach / r - 1.05) < 0.3) & ((mesh.face_normals[on, :2] * out).sum(axis=1) > 0.6 * reach)
+    skin = (abs(shaped_radius(out[:, 0], out[:, 1], square) / r - 1.05) < 0.3) & ((mesh.face_normals[on, :2] * out).sum(axis=1) > 0.6 * reach)
     sector = ((np.arctan2(out[skin, 1], out[skin, 0]) / np.pi + 1) * 18).astype(int) % 36
     for z in np.arange(front, front + r, 0.1 * r):
         if len(np.unique(sector[abs(points[skin, 2] - z) < 0.1 * r])) < 24:
@@ -1038,8 +1076,10 @@ def straightened(mesh: trimesh.Trimesh) -> np.ndarray:
     vertices, faces, _ = weld(mesh)
     vertices = flatten_ripples(vertices, faces)
     turn, back = centreline(vertices, faces), np.diag([-1.0, 1.0, -1.0, 1.0])
-    pairs = [sum(r * r for x, _, r, *_ in find_engines(trimesh.transform_points(vertices, way @ turn), faces) if x) for way in (np.eye(4), back)]
-    return back @ turn if pairs[1] > 2 * pairs[0] else turn
+    ahead, behind = (find_engines(trimesh.transform_points(vertices, way @ turn), faces) for way in (np.eye(4), back))
+    # shortcut: without a round engine at the stern any square pair at the bow turns the ship, tell bow pods from engines if such a ship shows up
+    rounded = any(not e[5] for e in ahead)
+    return back @ turn if sum(e[2] ** 2 for e in behind if e[0] and not (rounded and e[5])) > 2 * sum(e[2] ** 2 for e in ahead if e[0] or not e[5]) else turn
 
 
 class Reading(NamedTuple):
@@ -1047,7 +1087,7 @@ class Reading(NamedTuple):
     raw: RawSkin
     vertices: np.ndarray
     faces: np.ndarray
-    engines: list[tuple[float, float, float, float, float]]
+    engines: list[tuple[float, float, float, float, float, bool]]
     length: float
 
 
@@ -1068,13 +1108,13 @@ def read_ship(scene: trimesh.Scene) -> Reading:
     if length < 1.2 * max(width, height):
         raise ValueError("not longer than it is wide and tall, so this is not a large ship")
     engines = []
-    for x, y, r, back, front in find_engines(vertices, faces):
-        front = max(barrel_end(vertices[faces], s * x, y, r, front) for s in (1, -1))
+    for x, y, r, back, front, square in find_engines(vertices, faces):
+        front = max(barrel_end(vertices[faces], s * x, y, r, front, square) for s in (1, -1))
         r = min(r, abs(x) / 1.14) if x else r
         for ex, ey, er, *_ in engines:
             r = min(r, math.hypot(x - ex, y - ey) / 1.14 - er) if (x, y) != (ex, ey) else r
         if r > 0.024 * length / 3.6:
-            engines.append((x, y, r, back, front))
+            engines.append((x, y, r, back, front, square))
     if len(engines) < 2:
         raise ValueError("no engine pair recognised, so this is probably not a large ship")
     return Reading(hull_name, raw, vertices, faces, engines, length)
@@ -1117,11 +1157,11 @@ def fit_out(vertices, faces, machinery, engines: list, skin, length: float, hull
 
     kit, glow, lamps, taken = kit or Kit(), Kit(), lamps or Kit(), taken or Taken()
     anchors = []
-    for x, y, r, back, front in engines:
+    for x, y, r, back, front, square in engines:
         frame = np.eye(4)
         frame[:3, 3] = [x, y, back]
         with kit.at(frame):
-            build_nozzle(kit, r, front - back, glow, barrel)
+            build_nozzle(kit, r, front - back, glow, barrel, square)
         for z in np.arange(back, front, r):
             taken.add([x, y, z], 1.25 * r)
         anchors.append((x, y, back - 0.7 * r, r))

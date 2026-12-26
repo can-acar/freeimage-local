@@ -6,7 +6,7 @@ import numpy as np
 import trimesh
 from scipy import ndimage
 
-from ship_kit import ARMOUR, FRAME, GUNMETAL, LAMP, MID, VOID, Finish, Kit, build_hatch, build_nozzle, frame_at
+from ship_kit import ARMOUR, FRAME, GUNMETAL, LAMP, MID, VOID, Finish, Kit, build_hatch, build_nozzle, frame_at, shaped_radius, squared
 from ship_refit import PALE_HULL, Taken, View, fit_out, luma, raster, read_ship, reporter, vividness
 
 STEP = 0.02
@@ -55,8 +55,8 @@ def height_map(vertices: np.ndarray, faces: np.ndarray, engines: list, up: int) 
     triangles = vertices[faces]
     centres = triangles.mean(axis=1)
     keep = np.ones(len(faces), bool)
-    for x, y, r, _, front in engines:
-        keep &= (np.hypot(centres[:, 0] - x, centres[:, 1] - y) > 1.35 * r) | (centres[:, 2] > front + 0.3 * r)
+    for x, y, r, _, front, square in engines:
+        keep &= (shaped_radius(centres[:, 0] - x, centres[:, 1] - y, square) > 1.35 * r) | (centres[:, 2] > front + 0.3 * r)
     normals = trimesh.Trimesh(vertices, faces, process=False).face_normals
     view = View(triangles[keep], normals[keep], [0, -up, 0], [1, 0, 0], [0, 0, 1], cell=0.005)
     half = np.abs(vertices[:, 0]).max()
@@ -155,7 +155,7 @@ def steady(values: np.ndarray, size: int = 13) -> np.ndarray:
 def measured_lines(vertices: np.ndarray, faces: np.ndarray, engines: list) -> Lines:
     top, over, xs, zs = side_profile(vertices, faces, engines, 1)
     bottom, under, _, _ = side_profile(vertices, faces, engines, -1)
-    clear = max(front + 0.45 * r for _, _, r, _, front in engines)
+    clear = max(front + 0.45 * r for _, _, r, _, front, _ in engines)
     bow = float(vertices[:, 2].max())
     good = np.isfinite(top[:, 0]) & np.isfinite(bottom[:, 0]) & (zs > clear) & (zs < bow - 0.35)
     z = zs[good]
@@ -170,13 +170,17 @@ def measured_lines(vertices: np.ndarray, faces: np.ndarray, engines: list) -> Li
         return lambda q: np.interp(q, *reach)
 
     crest = np.nanmedian(over[:, 3:9], axis=1)
-    step = 4
-    rise = crest[:-step] - crest[step:]
-    rise[(zs[:-step] < clear) | (zs[:-step] > bow - 0.4)] = 0
-    at = int(np.nanargmax(rise))
-    bridge = float(zs[at + step // 2])
-    ahead, behind = z > bridge + 0.08, np.isfinite(crest) & (zs < bridge - 0.1) & (crest > crest[at + step] + 0.5 * rise[at])
-    if rise[at] < 0.04 or min(ahead.sum(), behind.sum()) < 12:
+    for step, least in ((4, 0.04), (12, 0.025)):
+        rise = crest[:-step] - crest[step:]
+        deck = (zs[:-step] >= clear) & (zs[:-step] <= bow - 0.4)
+        slope = max(np.nanmedian(rise[deck]), 0)
+        rise[~deck] = 0
+        at = int(np.nanargmax(rise))
+        bridge = float(zs[at + step // 2])
+        ahead, behind = z > bridge + 0.08, np.isfinite(crest) & (zs < bridge - 0.1) & (crest > crest[at + step] + 0.5 * rise[at])
+        if rise[at] - slope >= least and min(ahead.sum(), behind.sum()) >= 12:
+            break
+    else:
         raise ValueError("no raised bridge with a long deck ahead of it")
     sill = line(z, bottom[:, 6], 2)
     level = lambda share: np.array([np.interp(share * sill(q), xs[np.isfinite(row)], row[np.isfinite(row)]) for q, row in zip(z, under[good])])
@@ -184,8 +188,8 @@ def measured_lines(vertices: np.ndarray, faces: np.ndarray, engines: list) -> Li
     middle = np.nanmin(under[good][:, :9], axis=1)
     hung = ndimage.binary_opening(ndimage.binary_closing(steady(middle) < keel_low(z) - 0.02, iterations=8), iterations=5)
     belly = (float(z[hung].min()), float(z[hung].max())) if hung.any() else (0.0, 0.0)
-    centre = [back + 0.3 * (front - back) for x, _, _, back, front in engines if not x]
-    outboard = [back + 0.45 * (front - back) for x, _, _, back, front in engines if x]
+    centre = [back + 0.3 * (front - back) for x, _, _, back, front, _ in engines if not x]
+    outboard = [back + 0.45 * (front - back) for x, _, _, back, front, _ in engines if x]
     lines = Lines(
         line(z, top[:, 6], 3), line(z, top[:, 7], 1), sill, line(z, bottom[:, 7], 1),
         line(z, top[:, 4], 1), line(z, top[:, 5], 1), line(z[ahead], top[ahead, 2], 1), line(z[ahead], top[ahead, 3], 1),
@@ -307,7 +311,7 @@ def main_hull(lines: Lines, engine_front: float) -> list[Body]:
 
 def stern_quarters(lines: Lines, engines: list) -> list[Body]:
     stern, wide = lines.stern, 0.96 * float(min(lines.lip(lines.stern), lines.sill(lines.stern)))
-    inner = max((1.3 * r for x, _, r, _, _ in engines if not x), default=0.03)
+    inner = max((1.3 * r for x, _, r, *_ in engines if not x), default=0.03)
     if wide - inner < 0.06:
         return []
     middle, half = (wide + inner) / 2, (wide - inner) / 2
@@ -524,7 +528,7 @@ def fit_crew_ways(kit: Kit, lamps: Kit, lines: Lines, engines: list, taken: Take
     side_climbs = np.linspace(intake, lines.bow, 5)[1:-1]
 
     def in_engine(points):
-        return np.any([(np.hypot(points[:, 0] - x, points[:, 1] - y) < 1.3 * r) & (points[:, 2] < end + 0.25 * r) for x, y, r, _, end in engines], axis=0)
+        return np.any([(shaped_radius(points[:, 0] - x, points[:, 1] - y, square) < 1.3 * r) & (points[:, 2] < end + 0.25 * r) for x, y, r, _, end, square in engines], axis=0)
 
     def clear_of(climbs, z):
         return np.all([np.abs(z - at) > LADDER_WIDTH for at in climbs], axis=0) if len(climbs) else np.ones(len(z), bool)
@@ -552,39 +556,43 @@ def fit_crew_ways(kit: Kit, lamps: Kit, lines: Lines, engines: list, taken: Take
 
 def seated_engines(lines: Lines, engines: list) -> list:
     out = []
-    widest = max(r for x, _, r, _, _ in engines if x)
-    for x, y, r, back, front in engines:
+    widest = max(r for x, _, r, *_ in engines if x)
+    for x, y, r, back, front, square in engines:
         if x and r < widest:
             continue
         if x:
             deck = max(float(np.interp(abs(x) - 0.5 * r, [lines.shoulder(front), lines.lip(front)], [lines.shoulder_top(front), lines.lip_top(front)])), 0)
-            out.append((x, max(y, deck + 1.16 * r), r, back, front))
+            out.append((x, max(y, deck + 1.16 * r), r, back, front, square))
         else:
             floor, ceiling = float(lines.keel_low(lines.stern)) - 0.02, float(lines.roof(lines.stern)) - 0.1
             r = min(r, (ceiling - floor) / 2.24)
-            out.append((0.0, min(max(y, floor + 1.12 * r), ceiling - 1.12 * r), r, back, front))
+            out.append((0.0, min(max(y, floor + 1.12 * r), ceiling - 1.12 * r), r, back, front, square))
     return out
 
 
 def fit_engines(kit: Kit, lines: Lines, engines: list, paint: np.ndarray, tone: float):
     stripe = Finish(tuple(int(255 * c) for c in paint), 0.2, 0.5)
     dark = Finish(tuple(int(c * tone / PALE_HULL) for c in MID.rgb), 0.35, 0.5)
-    for x, y, r, back, front in engines:
+    for x, y, r, back, front, square in engines:
         long = front - back
-        for i in range(20):
-            turn = i / 20 * 2 * math.pi
-            with kit.at(frame_at(x, y, back + 0.1 * long, roll=turn)):
-                with kit.at(frame_at(0, 1.13 * r, 0)):
-                    kit.block(0.16 * r, 0.12 * r, 0.19 * long, FRAME, 0.02 * r)
-        for i in range(10):
-            turn = (i + 0.5) / 10 * 2 * math.pi
+        shell = Kit()
+        ribs, panels = (16, 8) if square else (20, 10)
+        for i in range(ribs):
+            turn = (i + 0.5 * square) / ribs * 2 * math.pi
+            with shell.at(frame_at(0, 0, 0.1 * long, roll=turn)):
+                with shell.at(frame_at(0, 1.13 * r, 0)):
+                    shell.block(0.16 * r, 0.12 * r, 0.19 * long, FRAME, 0.02 * r)
+        for i in range(panels):
+            turn = (i + 0.5) / panels * 2 * math.pi
             for at, size in ((0.36, 0.2), (0.62, 0.24), (0.84, 0.12)):
-                with kit.at(frame_at(x, y, back + at * long, roll=turn)):
-                    with kit.at(frame_at(0, 1.08 * r, 0)):
-                        kit.block(0.6 * r, 0.12 * r, size * long, dark if (i + int(10 * at)) % 3 else FRAME, 0.02 * r)
-        with kit.at(frame_at(x, y, front - 0.015 * long)):
+                with shell.at(frame_at(0, 0, at * long, roll=turn)):
+                    with shell.at(frame_at(0, 1.08 * r, 0)):
+                        shell.block(0.6 * r, 0.12 * r, size * long, dark if (i + int(10 * at)) % 3 else FRAME, 0.02 * r)
+        with shell.at(frame_at(0, 0, 0.985 * long)):
             if x:
-                kit.lathe([[1.1 * r, -0.02 * long], [1.15 * r, -0.016 * long], [1.15 * r, 0.016 * long], [1.1 * r, 0.02 * long]], stripe, 44)
+                shell.lathe([[1.1 * r, -0.02 * long], [1.15 * r, -0.016 * long], [1.15 * r, 0.016 * long], [1.1 * r, 0.02 * long]], stripe, 44)
+        with kit.at(frame_at(x, y, back)):
+            kit.merge(shell, square)
         if not x:
             continue
         middle, long = (max(back, lines.stern) + front) / 2, front - max(back, lines.stern)
@@ -601,8 +609,8 @@ def fit_engines(kit: Kit, lines: Lines, engines: list, paint: np.ndarray, tone: 
             kit.lathe([[0.5 * r, 0.02 * r], [0.52 * r, 0.05 * r], [0.52 * r, 0.09 * r], [0.46 * r, 0.12 * r]], GUNMETAL, 28, "y")
         outer = math.copysign(1, x)
         for turn in (-0.5, 0.15):
-            path = [[x + outer * 1.17 * r * math.cos(turn), y + 1.17 * r * math.sin(turn), z] for z in np.linspace(back + 0.1 * (front - back), front - 0.12 * (front - back), 5)]
-            kit.pipe(path, 0.05 * r, GUNMETAL, 7)
+            at = np.array([[outer * 1.17 * r * math.cos(turn), 1.17 * r * math.sin(turn), z] for z in np.linspace(back + 0.1 * (front - back), front - 0.12 * (front - back), 5)])
+            kit.pipe((squared(at) if square else at) + [x, y, 0], 0.05 * r, GUNMETAL, 7)
 
 
 def fins(lines: Lines, engines: list) -> list[Body]:
@@ -724,16 +732,16 @@ def build_ship(scene: trimesh.Scene, seed: int = 0) -> trimesh.Scene:
     report(f"{len(ship.engines)} engines recognised")
     lines = measured_lines(ship.vertices, ship.faces, ship.engines)
     engines = seated_engines(lines, ship.engines)
-    intake = max((front for x, _, _, _, front in engines if x), default=lines.stern + 0.4)
-    tail = min(back for *_, back, _ in engines)
+    intake = max((front for x, _, _, _, front, _ in engines if x), default=lines.stern + 0.4)
+    tail = min(back for _, _, _, back, *_ in engines)
     lines = shaped_ends(lines, intake)
     quarters = stern_quarters(lines, engines)
     bodies = main_hull(lines, intake) + quarters + superstructure(lines, (lines.stern + tail) / 2) + belly_pod(lines) + fins(lines, engines)
     hull = joined(bodies)
     barrels = Kit()
-    for x, y, r, back, front in engines:
+    for x, y, r, back, front, square in engines:
         with barrels.at(frame_at(x, y, back)):
-            build_nozzle(barrels, r, front - back, Kit())
+            build_nozzle(barrels, r, front - back, Kit(), square=square)
     barrel_points, barrel_faces, _, _ = barrels.mesh()
     built = np.concatenate([hull.points[hull.faces], barrel_points[barrel_faces]])
     if (np.ptp(built, axis=(0, 1)) < 0.9 * np.ptp(ship.vertices, axis=0)).any():
