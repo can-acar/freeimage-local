@@ -31,7 +31,7 @@ from trimesh.exchange.obj import export_obj
 import xatlas
 from PIL import Image, ImageOps
 from scipy.ndimage import binary_closing, binary_dilation, binary_erosion, binary_opening, binary_fill_holes, binary_propagation, distance_transform_edt, find_objects, gaussian_filter, label, map_coordinates, maximum_filter, sobel
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, cKDTree
 
 from building_builder import KINDS as BUILDINGS, RECIPE as BUILDING_RECIPE, build_building
 from building_reader import building_named, read_building
@@ -2371,6 +2371,35 @@ def tinted_glass_blobs(tinted: np.ndarray, fg: np.ndarray, sat: np.ndarray, rgb:
     return grown if grown.sum() <= 0.15 * area else glass
 
 
+# shortcut: limits set on 35 drawings (11 of 14 grey canopies found, none of 21 others taken for one); measure again when a ship with a canopy is plated over or a hatch stops the rebuild
+CANOPY_DARKNESS = (0.42, 0.46, 0.5, 0.54)
+CANOPY_SIZE = (0.018, 0.12)
+
+
+def shows_a_grey_canopy(rgba_image: Image.Image) -> bool:
+    arr = np.asarray(rgba_image.convert("RGBA"), dtype=np.float32) / 255.0
+    fg, val = arr[:, :, 3] > 30.0 / 255.0, arr[:, :, :3].max(axis=2)
+    sat = (val - arr[:, :, :3].min(axis=2)) / np.maximum(val, 1e-4)
+    if fg.all():
+        return False
+    area = float(fg.sum())
+    radius = max(1, round(0.012 * np.sqrt(area)))
+    for darkness in CANOPY_DARKNESS:
+        dark = binary_closing(fg & (val < darkness) & (sat < 0.45), iterations=max(1, radius // 3))
+        labels, count = label(binary_opening(dark, iterations=radius) & fg)
+        sizes = np.bincount(labels.ravel(), minlength=count + 1)[1:]
+        for i in np.flatnonzero((sizes > CANOPY_SIZE[0] * area) & (sizes < CANOPY_SIZE[1] * area)) + 1:
+            blob = labels == i
+            spots = np.argwhere(blob)
+            thin, wide = np.sqrt(np.maximum(np.linalg.eigvalsh(np.cov(spots.T)), 0.0))
+            rim = binary_dilation(blob, iterations=2 * radius) & ~blob
+            if thin < 1.0 or wide > 3 * thin or (rim & ~fg).any() or len(spots) < 0.75 * ConvexHull(spots).volume:
+                continue
+            if np.median(val[rim]) >= 0.6 and (val[rim] > 1.5 * np.median(val[blob])).mean() >= 0.65:
+                return True
+    return False
+
+
 def generate_material_id_map(pil_image: Image.Image) -> Image.Image:
     arr = np.asarray(pil_image.convert("RGBA"), dtype=np.float32) / 255.0
     alpha = arr[:, :, 3]
@@ -3327,13 +3356,17 @@ def generate_3d_mesh(body: dict) -> dict:
             if rebuilds and not may_be_a_ship:
                 engine_label += " (surface rebuild skipped: the prompt does not name a ship)"
                 rebuilds = False
+            keeps_cockpit = rebuilds and engine_3d == "trellis2" and shows_a_grey_canopy(rgba_image)
+            if keeps_cockpit:
+                engine_label += " (surface rebuild skipped: ships with a cockpit canopy keep their generated surface)"
+                rebuilds = False
             if rebuilds:
                 try:
                     out_mesh = out_mesh.copy(include_cache=True) if engine_3d == "trellis2" else line_up(out_mesh, engine_3d == "blueprint_mv")
                 except Exception as exc:
                     print(f"Surface rebuild skipped, the ship could not be lined up: {exc}")
                     rebuilds = False
-            if rebuilds and glass_is_a_shadow(out_mesh):
+            if (rebuilds or keeps_cockpit) and glass_is_a_shadow(out_mesh):
                 del out_mesh.metadata["glass_part"]
                 print("Glass off the centreline taken as a shaded hull side")
             parts = studio_parts(out_mesh)

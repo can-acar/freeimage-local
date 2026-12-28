@@ -2049,6 +2049,41 @@ class ShipRefitTest(unittest.TestCase):
             self.assertIn("glass", trimesh.load(OUT_DIR / f"{meta['id']}.glb").geometry)
             serve.delete_output_item({"id": meta["id"]})
 
+    def test_a_grey_canopy_in_the_drawing_keeps_a_trellis_ship_as_generated(self):
+        import numpy as np
+        import ship_refit
+        import trimesh
+        from PIL import ImageDraw
+
+        def drawing(canopy=(60, 62, 66), hull=(225, 226, 228), spot=(130, 187), size=(40, 27)):
+            img = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(img)
+            draw.rectangle([40, 120, 360, 280], fill=hull)
+            draw.ellipse([spot[0] - size[0], spot[1] - size[1], spot[0] + size[0], spot[1] + size[1]], fill=canopy)
+            return img
+
+        self.assertTrue(serve.shows_a_grey_canopy(drawing()))
+        for case, img in {
+            "no patch": drawing(canopy=(225, 226, 228)), "light patch": drawing(canopy=(170, 172, 176)), "dark hull": drawing(hull=(110, 112, 116)),
+            "nozzle at the edge": drawing(spot=(350, 187)), "small hatch": drawing(size=(12, 9)), "long slot": drawing(size=(90, 9)),
+            "nothing drawn": Image.new("RGBA", (400, 400), (0, 0, 0, 0)), "no background removed": drawing().convert("RGB"),
+        }.items():
+            self.assertFalse(serve.shows_a_grey_canopy(img), case)
+
+        drawing().save(OUT_DIR / "canopy-source.png")
+        mesh = self.ship().geometry["hull"]
+        shade = (mesh.face_normals[:, 1] > 0.5) & (np.abs(mesh.triangles_center[:, 0]) > 0.15)
+        mesh.metadata["glass_part"] = shade
+        made = lambda *a, **k: (mesh.copy(), Image.new("RGB", (8, 8)))
+        for engine, kept in (("trellis2", True), ("sf3d", False)):
+            body = {"source_url": "/outputs/canopy-source.png", "engine_3d": engine, "remove_bg": False, "seed": 5, "target_faces": 60000, "build_hull": True}
+            with self.subTest(engine), mock.patch.object(ship_refit, "TEXTURE_SIZE", 256), mock.patch.multiple(serve, unload_models=mock.DEFAULT, stand_level=mock.DEFAULT, generate_trellis2_mesh=made, generate_sf3d_mesh_and_texture=made):
+                meta = serve.generate_3d_mesh(body)
+            self.assertEqual("ships with a cockpit canopy keep their generated surface" in meta["engine"], kept, meta["engine"])
+            self.assertEqual(meta["faces"] > len(mesh.faces), not kept)
+            self.assertNotIn("glass", trimesh.load(OUT_DIR / f"{meta['id']}.glb").geometry)
+            serve.delete_output_item({"id": meta["id"]})
+
     def test_square_engines_are_recognised_and_get_square_nozzles_while_round_ones_stay_round(self):
         import numpy as np
         import ship_builder
