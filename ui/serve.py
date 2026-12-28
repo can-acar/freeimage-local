@@ -2268,7 +2268,7 @@ SPACECRAFT_RE = re.compile(
 # shortcut: a word list, so a ship with an unusual name gets the neutral object sheet; pick a ship skeleton or add the word when one shows up
 SHIP_WORD_RE = re.compile(
     r"(?<!anti-)\b((?!craftsmanship)\w*ships?|(?:star)?fighters|(?:battle)?cruisers|interceptors|freighters|destroyers|bombers|corvettes|frigates|"
-    r"shuttles?|dreadnoughts?|carriers?|haulers?|yachts?|recyclers?|reapers?|pathfinders?|(?:light|small|large|heavy)\s+cargo(?!\s+(?:container|crate|box|bay|pod|pad|lift))|[xy]-wings?|gemi(?!ni)\w*|uzay\s*(?:mekiği|aracı))\b",
+    r"space\s+vessels?|shuttles?|dreadnoughts?|carriers?|haulers?|yachts?|recyclers?|reapers?|pathfinders?|(?:light|small|large|heavy)\s+cargo(?!\s+(?:container|crate|box|bay|pod|pad|lift))|[xy]-wings?|gemi(?!ni)\w*|uzay\s*(?:mekiği|aracı))\b",
     re.IGNORECASE,
 )
 TEXTURE_RE = re.compile(
@@ -3130,7 +3130,8 @@ def generate_3d_mesh(body: dict) -> dict:
     source_name = Path(source_image_url).stem
     if prompt == source_name:
         prompt = ""
-    if prompt and not shows_a_ship(prompt, source_ship_skeleton(source_image_url) or ""):
+    may_be_a_ship = not prompt or shows_a_ship(prompt, source_ship_skeleton(source_image_url) or "")
+    if not may_be_a_ship:
         print("Hull plating left off: the prompt does not name a ship")
         material_regions = material_regions | {"plating": False}
     if engine_3d == "blueprint_mv":
@@ -3322,9 +3323,17 @@ def generate_3d_mesh(body: dict) -> dict:
             spin_status = out_mesh.metadata.pop("spin_status", None)
             texture_stats = out_mesh.metadata.pop("texture_stats", None)
             out_mesh.metadata["cockpit_wall"] = cockpit_wall_for(source_image_url)
-            rebuilds = engine_3d == "trellis2" and body.get("refit", True) and target_faces >= DETAILED_FACES
-            shaded, as_generated = rebuilds and glass_is_a_shadow(out_mesh), dict(out_mesh.metadata)
-            if shaded:
+            rebuilds, as_generated = body.get("refit", True) and target_faces >= DETAILED_FACES, out_mesh
+            if rebuilds and not may_be_a_ship:
+                engine_label += " (surface rebuild skipped: the prompt does not name a ship)"
+                rebuilds = False
+            if rebuilds:
+                try:
+                    out_mesh = out_mesh.copy(include_cache=True) if engine_3d == "trellis2" else line_up(out_mesh, engine_3d == "blueprint_mv")
+                except Exception as exc:
+                    print(f"Surface rebuild skipped, the ship could not be lined up: {exc}")
+                    rebuilds = False
+            if rebuilds and glass_is_a_shadow(out_mesh):
                 del out_mesh.metadata["glass_part"]
                 print("Glass off the centreline taken as a shaded hull side")
             parts = studio_parts(out_mesh)
@@ -3332,8 +3341,8 @@ def generate_3d_mesh(body: dict) -> dict:
                 parts, refit_note = refit_large_ship(parts, seed, OUT / f"{item_id}.raw.glb", bool(body.get("build_hull", False)))
                 engine_label += refit_note
             refitted = "fittings_0" in parts.geometry
-            if shaded and not refitted:
-                out_mesh.metadata.update(as_generated)
+            if rebuilds and not refitted:
+                out_mesh = as_generated
                 parts = studio_parts(out_mesh)
             parts.export(str(OUT / glb_name), file_type="glb", extension_webp=refitted)
             shown = list(parts.geometry.values()) if refitted else [out_mesh]
@@ -3617,7 +3626,21 @@ def face_forward(mesh: trimesh.Trimesh) -> np.ndarray:
 def stand_level(mesh: trimesh.Trimesh) -> None:
     lean = trimesh.transformations.rotation_matrix(camera_tilt(mesh), [1, 0, 0])
     mesh.apply_transform(lean)
-    moved = face_forward(mesh) @ lean
+    move_spin(mesh, face_forward(mesh) @ lean)
+
+
+def line_up(mesh: trimesh.Trimesh, nose_known: bool) -> trimesh.Trimesh:
+    turned = mesh.copy(include_cache=True)
+    moved = np.eye(4) if nose_known else face_forward(turned)
+    level = straightened(turned)
+    if nose_known and level[2, 2] < 0:
+        level = np.diag([-1.0, 1.0, -1.0, 1.0]) @ level
+    turned.apply_transform(level)
+    move_spin(turned, level @ moved)
+    return turned
+
+
+def move_spin(mesh: trimesh.Trimesh, moved: np.ndarray) -> None:
     if mesh.metadata.get("spin_part") is not None:
         faces, frame = mesh.metadata["spin_part"]
         placed = moved @ frame

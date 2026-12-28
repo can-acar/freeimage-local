@@ -14,6 +14,8 @@ SPACING = 0.035
 FAR = 0.08
 # shortcut: set between three large ships (0.20 and 0.26 good, 0.51 bad), measure again when more ships have been built
 MOST_UNLIKE = 0.38
+# shortcut: in engine radii, set between six generated ships (0.6 good, 3.4 bad); seat low engines inside the stern when such ships should get a built hull too
+MOST_LIFT = 1.0
 TOWER, DECK, LOWER_HULL = 1.18, 0.55, 0.72
 KEEL_PAINT = 0.8
 SNOUT, MOUTH, QUARTER = 0.26, 0.14, 0.11
@@ -799,6 +801,8 @@ def build_ship(scene: trimesh.Scene, seed: int = 0) -> trimesh.Scene:
     report(f"{len(ship.engines)} engines recognised")
     frame = framed(measured_lines(ship.vertices, ship.faces, ship.engines), ship.engines)
     lines, hull = frame.lines, frame.hull
+    if any(abs(x - was) < 1e-6 and y - low > MOST_LIFT * r for x, y, *_ in frame.engines for was, low, r, *_ in ship.engines if was):
+        raise ValueError("its engines sit too low for a hull built in code")
     barrels = Kit()
     for x, y, r, back, front, square in frame.engines:
         with barrels.at(frame_at(x, y, back)):
