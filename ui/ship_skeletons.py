@@ -2,7 +2,7 @@ import re
 
 import numpy as np
 import trimesh
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
 
 HULL = (0.9, 0.91, 0.93)
 HULL_TONES = (
@@ -89,12 +89,13 @@ def light_fighter():
     parts = [
         (loft([(-1.5, 0.26, 0.2, -0.16), (-0.3, 0.3, 0.24, -0.16), (0.9, 0.16, 0.14, -0.1), (2.1, 0.03, 0.02, -0.02)]), HULL),
         (loft([(-0.1, 0.12, 0.3, 0.12), (0.5, 0.1, 0.27, 0.12), (0.9, 0.04, 0.16, 0.1)]), GLASS),
-        (cyl(0.16, 0.3, [0, 0.0, -1.6]), ENGINE),
     ]
     return parts + both_sides(lambda s: [
+        (cyl(0.11, 0.35, [s * 0.17, 0.0, -1.62]), ENGINE),
         (slab([(s * 0.25, 0.4), (s * 0.25, -1.3), (s * 1.6, -1.45), (s * 1.6, -1.15)], 0.02, -0.04), HULL),
         (cyl(0.025, 0.7, [s * 1.6, -0.01, -0.95], 10), DARK),
         (slab([(s * 0.18, -0.8), (s * 0.18, -1.45), (s * 0.55, -1.5)], 0.22, 0.12), HULL),
+        (slab([(s * 0.17, -1.32), (s * 0.17, -1.78), (s * 0.8, -1.86), (s * 0.8, -1.68)], 0.01, -0.02), HULL),
     ])
 
 
@@ -169,6 +170,12 @@ def render_skeleton_sheet(name: str, panel_width: int, height: int, hull: tuple 
     for i, (yaw, pitch) in enumerate(SHEET_VIEWS):
         sheet.paste(rasterize_skeleton(name, panel_width, height, hull, yaw, pitch)[0], (i * panel_width, 0))
     return sheet
+
+
+def skeleton_edges(render: Image.Image) -> Image.Image:
+    edges = render.convert("L").filter(ImageFilter.FIND_EDGES).point(lambda v: 255 if v > 18 else 0).convert("RGB")
+    ImageDraw.Draw(edges).rectangle((0, 0, edges.width - 1, edges.height - 1), outline=(0, 0, 0), width=3)
+    return edges
 
 
 def skeleton_spin_mask(name: str, width: int, height: int) -> np.ndarray:

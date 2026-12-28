@@ -65,7 +65,7 @@ cmd_generate() {
 }
 
 cmd_serve() {
-  local py="python3" sd_cmd=""
+  local py="python3" sd_cmd="" controlnet="$FI_HOME/models/Z-Image-Turbo-Fun-Controlnet-Union-2.1-lite-2601-8steps.safetensors"
   if [ -x "$ROOT/.venv/bin/python" ]; then py="$ROOT/.venv/bin/python"; fi
   if [ -x "$FI_HOME/bin/sd-server" ] && [ -f "$FI_HOME/models/z_image_turbo_int8_convrot.safetensors" ]; then
     engine_args
@@ -77,7 +77,8 @@ cmd_serve() {
     info "sd-server models not present; using PyTorch MPS Z-Image-Turbo + Hunyuan3D-2mini ($FI_DEVICE)"
   fi
   ok "open http://localhost:$UI_PORT"
-  FI_SD_URL="http://127.0.0.1:$SD_PORT" FI_SD_CMD="$sd_cmd" FI_SD_PID="${SD_PID:-}" FI_SD_LOG="$FI_HOME/server.log" \
+  [ -f "$controlnet" ] || controlnet=""
+  FI_SD_URL="http://127.0.0.1:$SD_PORT" FI_SD_CMD="$sd_cmd" FI_SD_CONTROLNET="$controlnet" FI_SD_PID="${SD_PID:-}" FI_SD_LOG="$FI_HOME/server.log" \
     FI_OUT="$ROOT/outputs" "$py" "$ROOT/ui/serve.py" --port "$UI_PORT"
 }
 
