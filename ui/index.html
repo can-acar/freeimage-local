@@ -1,16 +1,16 @@
-s
 <!doctype html>
 <html lang="en">
 
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FreeImage × Hunyuan3D Local Studio</title>
+  <title>Drydock</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23080b12'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%2300e5ff'/%3E%3C/svg%3E">
   <script type="importmap">
 {
   "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    "three": "/three/three.module.min.js",
+    "three/addons/": "/three/addons/"
   }
 }
 </script>
@@ -125,7 +125,7 @@ s
       min-height: 0;
       display: grid;
       grid-template-columns: 380px 1fr;
-      grid-template-rows: 1fr 176px;
+      grid-template-rows: 1fr 194px;
     }
 
     .dock {
@@ -141,7 +141,7 @@ s
 
     .tabs {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, 1fr);
       gap: 4px;
       background: var(--bg);
       padding: 4px;
@@ -155,7 +155,8 @@ s
       color: var(--muted);
       font-size: 12px;
       font-weight: 600;
-      padding: 8px 6px;
+      padding: 8px 0;
+      white-space: nowrap;
       border-radius: 7px;
       cursor: pointer;
       transition: 0.15s;
@@ -229,9 +230,10 @@ s
 
     .preset-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
       gap: 6px;
       max-height: 158px;
+      overflow-x: hidden;
       overflow-y: auto;
       margin-bottom: 8px;
       padding-right: 2px;
@@ -248,6 +250,7 @@ s
       display: flex;
       flex-direction: column;
       gap: 2px;
+      min-width: 0;
       transition: 0.12s;
     }
 
@@ -297,39 +300,14 @@ s
       object-fit: contain;
     }
 
-    .sample-strip {
-      display: grid;
-      grid-template-columns: repeat(5, 1fr);
-      gap: 6px;
-      margin-top: 8px;
-    }
-
-    .sample-thumb {
-      aspect-ratio: 1;
-      border-radius: 7px;
-      overflow: hidden;
-      border: 2px solid transparent;
-      cursor: pointer;
-      background: var(--bg);
-      padding: 0;
-    }
-
-    .sample-thumb.selected {
-      border-color: var(--cyan);
-      box-shadow: 0 0 10px rgba(0, 229, 255, 0.35);
-    }
-
-    .sample-thumb img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      display: block;
-    }
-
     .param-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
       gap: 10px;
+    }
+
+    .param-grid > div {
+      min-width: 0;
     }
 
     select,
@@ -435,11 +413,42 @@ s
       flex: 1;
       position: relative;
       min-height: 0;
+      overflow: hidden;
     }
 
     #viewport-3d {
       width: 100%;
       height: 100%;
+    }
+
+    #stage-strip {
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      bottom: 12px;
+      display: flex;
+      gap: 6px;
+      pointer-events: none;
+      z-index: 5;
+    }
+
+    #stage-strip button {
+      flex: 1;
+      pointer-events: auto;
+      border: 0;
+      border-radius: 6px;
+      padding: 6px 0;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      background: rgba(148, 163, 184, 0.16);
+      color: var(--muted);
+      cursor: pointer;
+    }
+
+    #stage-strip button.active {
+      background: #f97316;
+      color: #fff;
     }
 
     #viewport-2d {
@@ -448,10 +457,11 @@ s
       display: none;
       align-items: center;
       justify-content: center;
-      gap: 18px;
-      padding: 68px 24px 24px;
+      flex-wrap: wrap;
+      gap: 14px;
+      padding: 68px 20px 20px;
       overflow: auto;
-      background: rgba(8, 11, 18, 0.92);
+      background: var(--bg);
       z-index: 5;
     }
 
@@ -464,9 +474,9 @@ s
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 12px;
-      flex: 1 1 0;
-      min-width: 0;
-      max-width: 380px;
+      flex: 1 1 250px;
+      min-width: 240px;
+      max-width: 340px;
       width: 100%;
       max-height: 100%;
       display: flex;
@@ -482,6 +492,74 @@ s
       object-fit: contain;
       background: repeating-conic-gradient(#161e2e 0% 25%, #0e1420 0% 50%) 50% / 16px 16px;
       display: block;
+    }
+
+    .matid-stage {
+      position: relative;
+      width: 100%;
+      height: 290px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: repeating-conic-gradient(#161e2e 0% 25%, #0e1420 0% 50%) 50% / 16px 16px;
+    }
+
+    .matid-stage img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: transparent;
+      display: block;
+      pointer-events: none;
+    }
+
+    #matid-canvas {
+      position: absolute;
+      left: 0;
+      top: 0;
+      opacity: 0.52;
+      cursor: crosshair;
+      touch-action: none;
+      image-rendering: pixelated;
+    }
+
+    .matid-toolbar {
+      width: 100%;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px;
+    }
+
+    .mat-swatch {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 3px 6px;
+      border-radius: 5px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .mat-swatch.active {
+      border-color: var(--cyan);
+      color: var(--cyan);
+      background: rgba(0, 229, 255, 0.12);
+    }
+
+    .mat-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
     }
 
     .pip-preview {
@@ -541,24 +619,25 @@ s
     }
 
     .telemetry-bar {
-      height: 52px;
-      padding: 0 16px;
+      min-height: 52px;
+      padding: 6px 14px;
       background: rgba(16, 22, 36, 0.94);
       border-top: 1px solid var(--border);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       flex-shrink: 0;
     }
 
     .telemetry-stats {
       display: flex;
-      gap: 14px;
+      gap: 10px;
       font-family: var(--mono);
       font-size: 11px;
       color: var(--muted);
       flex-wrap: wrap;
+      min-width: 0;
     }
 
     .telemetry-stats b {
@@ -568,7 +647,8 @@ s
     .export-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
+      flex-shrink: 0;
     }
 
     .btn-sm {
@@ -578,9 +658,11 @@ s
       text-decoration: none;
       font-size: 11px;
       font-weight: 600;
-      padding: 6px 10px;
+      padding: 5px 9px;
       border-radius: 7px;
       cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .btn-sm:hover {
@@ -674,7 +756,7 @@ s
 
     .hist-thumb {
       width: 100%;
-      height: 70px;
+      height: 66px;
       flex-shrink: 0;
       border-radius: 6px;
       background: var(--bg);
@@ -782,7 +864,7 @@ s
 
       .workspace {
         grid-template-columns: 1fr;
-        grid-template-rows: auto 520px 180px;
+        grid-template-rows: auto 520px 194px;
       }
 
       .dock {
@@ -798,7 +880,7 @@ s
   <header>
     <div class="brand">
       <span class="dot"></span>
-      <div>FREEIMAGE <span>×</span> HUNYUAN3D STUDIO</div>
+      <div>DRYDOCK</div>
     </div>
     <div class="status-row">
       <span class="pill active" id="status-device">Device: Detecting...</span>
@@ -817,6 +899,7 @@ s
         <button type="button" data-mode="img23d" class="active">Image → 3D</button>
         <button type="button" data-mode="txt23d">Text → 3D</button>
         <button type="button" data-mode="txt2img">Text → 2D</button>
+        <button type="button" data-mode="code">Code → 3D</button>
       </div>
 
       <div id="prompt-section" class="card">
@@ -834,10 +917,72 @@ s
         </label>
       </div>
 
+      <div id="material-regions-card" class="card">
+        <div class="section-label">
+          <span>Region Materials (PBR)</span>
+          <span style="font-family:var(--mono);font-size:10px;color:var(--teal);">0 MB VRAM</span>
+        </div>
+        <div class="param-grid">
+          <div>
+            <div class="section-label">Hull Armor</div>
+            <select id="mat-hull">
+              <option value="auto" selected>Auto</option>
+              <option value="brushed_titanium">Brushed Titanium</option>
+              <option value="matte_ceramic">Matte Ceramic</option>
+              <option value="dark_carbon">Dark Carbon Weave</option>
+              <option value="weathered_steel">Weathered Steel</option>
+            </select>
+          </div>
+          <div>
+            <div class="section-label">Cockpit / Glass</div>
+            <select id="mat-cockpit">
+              <option value="auto" selected>Auto</option>
+              <option value="dark_glass">Dark Reflective Glass</option>
+              <option value="cyan_visor">Cyan Armored Visor</option>
+              <option value="gold_foil">Gold Thermal Foil</option>
+            </select>
+          </div>
+          <div>
+            <div class="section-label">Thrusters / Glow</div>
+            <select id="mat-thruster">
+              <option value="auto" selected>Auto</option>
+              <option value="cyan_plasma">Cyan Plasma</option>
+              <option value="orange_flame">Orange Exhaust</option>
+              <option value="violet_ion">Violet Ion</option>
+            </select>
+          </div>
+          <div>
+            <div class="section-label">Trim &amp; Accents</div>
+            <select id="mat-accent">
+              <option value="auto" selected>Auto</option>
+              <option value="amber">Amber Tactical</option>
+              <option value="crimson">Crimson Markings</option>
+              <option value="copper">Copper Conduit</option>
+            </select>
+          </div>
+        </div>
+        <label class="toggle-row">
+          <span>Ship hull plating on sides the image does not show</span>
+          <input type="checkbox" id="ship-plating" checked>
+        </label>
+        <div style="margin-top:8px;">
+          <div class="section-label">Ship skeleton (shapes the 2D concept)</div>
+          <select id="ship-skeleton">
+            <option value="" selected>None</option>
+            <option value="cruiser">Cruiser</option>
+            <option value="battlecruiser">Battlecruiser</option>
+            <option value="lightFighter">Light Fighter</option>
+            <option value="largeCargo">Large Cargo</option>
+            <option value="colonyShip">Colony Ship</option>
+            <option value="deathstar">Deathstar</option>
+          </select>
+        </div>
+      </div>
+
       <div id="image-section" class="card">
         <div class="section-label">
           <span>Source Image</span>
-          <span style="font-family:var(--mono);font-size:10px;color:var(--teal);">Click sample or drop</span>
+          <span style="font-family:var(--mono);font-size:10px;color:var(--teal);">Click or drop</span>
         </div>
         <div class="dropzone" id="dropzone">
           <img id="upload-preview" alt="" hidden>
@@ -846,10 +991,13 @@ s
           </div>
           <input type="file" id="file-input" accept="image/*" hidden>
         </div>
-        <div class="section-label" style="margin-top:10px;">
-          <span>Sample Visuals</span>
-        </div>
-        <div class="sample-strip" id="sample-strip"></div>
+      </div>
+
+      <div id="view-params" class="card">
+        <label class="toggle-row">
+          <span>Multi-view sheet (Hunyuan builds from front + rear + side drawings; uploads have only the front)</span>
+          <input type="checkbox" id="rear-view" checked>
+        </label>
       </div>
 
       <div id="mesh-params" class="card">
@@ -858,9 +1006,12 @@ s
         </div>
         <div style="margin-bottom:10px;">
           <select id="engine-3d">
-            <option value="hunyuan_sf3d" selected>Hunyuan3D-2mini + SF3D AI Paint (Hybrid)</option>
-            <option value="sf3d">SF3D Fast 3D + PBR (3.75 GB · ~5s)</option>
-            <option value="hunyuan_pbr">Hunyuan3D-2mini + Sci-Fi Armor Atlas</option>
+            <option value="trellis2" selected>TRELLIS.2-4B PBR (best quality · single image · 5–9 min)</option>
+            <option value="hunyuan_sf3d">Hunyuan3D-2mini + SF3D paint (~1.5 min)</option>
+            <option value="hunyuan2_sf3d">Hunyuan3D-2 Pro (2.6B) + SF3D paint (~1.5 min)</option>
+            <option value="hunyuan_pbr">Hunyuan3D-2mini + armour pattern (ignores the drawing's colours · ~40 s)</option>
+            <option value="sf3d">SF3D quick preview (rough shape · ~40 s)</option>
+            <option value="blueprint_mv">Blueprint sheet / top view, nose up or sideways → Hunyuan3D-2mv (~3 min)</option>
           </select>
         </div>
         <div class="param-grid">
@@ -878,6 +1029,7 @@ s
               <option value="192">192 (Fast)</option>
               <option value="256">256 (Standard)</option>
               <option value="320" selected>320 (Fine)</option>
+              <option value="384">384 (Ultra)</option>
             </select>
           </div>
           <div>
@@ -885,8 +1037,9 @@ s
             <select id="target-faces">
               <option value="1500">1,500 (Low-Poly)</option>
               <option value="6000">6,000 (Game Ready)</option>
-              <option value="15000" selected>15,000 (High Poly)</option>
+              <option value="15000">15,000 (High)</option>
               <option value="30000">30,000 (Ultra)</option>
+              <option value="60000" selected>60,000 (Detail)</option>
             </select>
           </div>
           <div>
@@ -898,6 +1051,18 @@ s
           <span>Remove background (rembg)</span>
           <input type="checkbox" id="remove-bg" checked>
         </label>
+        <label class="toggle-row" title="TRELLIS.2 only: when the 2D concept came from a ship skeleton, its rough 3D shape steers the first TRELLIS stage">
+          <span>Follow ship skeleton in 3D (TRELLIS)</span>
+          <input type="checkbox" id="skeleton-guide">
+        </label>
+        <label class="toggle-row" title="TRELLIS.2 only, from 30,000 faces up: large ships get clean hull panels, real engines, turrets, hatches and lit windows built in code. Adds about 140,000 faces to the GLB; the OBJ keeps the generated mesh. Ships with a canopy and other objects are left alone">
+          <span>Rebuild hull surface (large ships)</span>
+          <input type="checkbox" id="refit" checked>
+        </label>
+        <label class="toggle-row" title="Needs the hull rebuild above: the whole hull is built in code from the measurements of the generated ship. Works for long wedge-shaped ships; when the result is not close enough to the generated ship, only its surface is rebuilt as before">
+          <span>Build the whole hull in code (wedge ships)</span>
+          <input type="checkbox" id="build-hull" checked>
+        </label>
       </div>
 
       <div id="img-params" class="card" hidden>
@@ -908,10 +1073,10 @@ s
           <div>
             <div class="section-label">Resolution</div>
             <select id="shape-2d">
-              <option value="512x512" selected>1:1 Game Asset (512×512 · ~17s)</option>
+              <option value="512x512">1:1 Game Asset (512×512 · ~17s)</option>
               <option value="768x768">1:1 Balanced (768×768 · ~39s)</option>
               <option value="1024x512">2:1 Planet Map (1024×512 · ~35s)</option>
-              <option value="1024x1024">1:1 High-Res (1024×1024)</option>
+              <option value="1024x1024" selected>1:1 High-Res (1024×1024 · best for 3D)</option>
               <option value="1344x768">16:9 Banner (1344×768)</option>
               <option value="1536x768">2:1 HD Planet Map (1536×768)</option>
               <option value="896x1152">3:4 Portrait (896×1152)</option>
@@ -936,6 +1101,241 @@ s
         </label>
       </div>
 
+      <div id="code-params" class="card" hidden>
+        <div class="section-label">
+          <span>Built in Code (no AI model)</span>
+        </div>
+        <div class="param-grid">
+          <div>
+            <label class="section-label" for="code-model">Model</label>
+            <select id="code-model">
+              <option value="probe" selected>Espionage Probe</option>
+              <option value="satellite">Solar Satellite</option>
+              <option value="turret">Plasma Turret</option>
+              <option value="warship">Warship</option>
+              <option value="building">Building</option>
+            </select>
+          </div>
+          <div>
+            <label class="section-label" for="code-paint">Accent Colour</label>
+            <input type="color" id="code-paint" value="#961e1a">
+          </div>
+          <div data-code-model="probe">
+            <label class="section-label" for="code-reach">Fin Length</label>
+            <select id="code-reach" name="reach">
+              <option value="0.7">Short</option>
+              <option value="1" selected>Normal</option>
+              <option value="1.4">Long</option>
+            </select>
+          </div>
+          <div data-code-model="satellite" hidden>
+            <label class="section-label" for="code-panels">Panels per Wing</label>
+            <select id="code-panels" name="panels">
+              <option>1</option>
+              <option>2</option>
+              <option selected>3</option>
+              <option>4</option>
+              <option>5</option>
+              <option>6</option>
+            </select>
+          </div>
+          <div data-code-model="turret" hidden>
+            <label class="section-label" for="code-barrels">Barrels</label>
+            <select id="code-barrels" name="barrels">
+              <option>1</option>
+              <option selected>2</option>
+              <option>3</option>
+              <option>4</option>
+            </select>
+          </div>
+          <div data-code-model="turret building" hidden>
+            <label class="section-label" for="code-sides">Base Shape</label>
+            <select id="code-sides" name="sides">
+              <option value="4">Square</option>
+              <option value="5">Pentagon</option>
+              <option value="6">Hexagon</option>
+              <option value="8" selected>Octagon</option>
+              <option value="12">Round</option>
+            </select>
+          </div>
+          <div data-code-model="turret warship building" hidden>
+            <label class="section-label" for="code-body">Body Colour</label>
+            <input type="color" id="code-body" name="body" value="#484e57">
+          </div>
+          <div data-code-model="turret building" hidden>
+            <label class="section-label" for="code-base">Base Colour</label>
+            <input type="color" id="code-base" name="base" value="#484e57">
+          </div>
+          <div data-code-model="turret" hidden>
+            <label class="section-label" for="code-thickness">Barrel Thickness</label>
+            <input type="range" id="code-thickness" name="thickness" min="0.6" max="2.4" step="0.05" value="1">
+            <output>1</output>
+          </div>
+          <div data-code-model="turret" hidden>
+            <label class="section-label" for="code-length">Barrel Length</label>
+            <input type="range" id="code-length" name="length" min="0.3" max="1.5" step="0.05" value="1">
+            <output>1</output>
+          </div>
+          <div data-code-model="turret" hidden>
+            <label class="section-label" for="code-spacing">Barrel Gap</label>
+            <input type="range" id="code-spacing" name="spacing" min="0.8" max="3" step="0.05" value="1">
+            <output>1</output>
+          </div>
+          <div data-code-model="turret" hidden>
+            <label class="section-label" for="code-height">Mount Height</label>
+            <input type="range" id="code-height" name="height" min="0.9" max="1.7" step="0.05" value="1">
+            <output>1</output>
+          </div>
+          <div data-code-model="turret" hidden>
+            <label class="section-label" for="code-elevation">Barrel Angle</label>
+            <input type="range" id="code-elevation" name="elevation" min="0" max="25" step="1" value="9">
+            <output>9</output>
+          </div>
+          <div data-code-model="turret" hidden>
+            <label class="section-label" for="code-coils">Coils</label>
+            <input type="range" id="code-coils" name="coils" min="3" max="10" step="1" value="7">
+            <output>7</output>
+          </div>
+          <div data-code-model="turret" hidden>
+            <label class="section-label" for="code-width">Base Width</label>
+            <input type="range" id="code-width" name="width" min="0.85" max="1.3" step="0.05" value="1">
+            <output>1</output>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-engines">Engines</label>
+            <select id="code-engines" name="engines">
+              <option selected>2</option>
+              <option>3</option>
+              <option>4</option>
+            </select>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-square">Engine Shape</label>
+            <select id="code-square" name="square">
+              <option value="0" selected>Round</option>
+              <option value="1">Square</option>
+            </select>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-stripes">Stripes</label>
+            <select id="code-stripes" name="stripes">
+              <option value="0">None</option>
+              <option value="1" selected>Along the deck edges</option>
+              <option value="2">Across the deck</option>
+              <option value="3">Both</option>
+            </select>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-beam">Hull Width</label>
+            <input type="range" id="code-beam" name="beam" min="0.35" max="0.75" step="0.01" value="0.56">
+            <output>0.56</output>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-nose">Bow Width</label>
+            <input type="range" id="code-nose" name="nose" min="0.08" max="0.4" step="0.01" value="0.12">
+            <output>0.12</output>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-taper">Widest Point</label>
+            <input type="range" id="code-taper" name="taper" min="0" max="0.6" step="0.01" value="0.15">
+            <output>0.15</output>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-depth">Hull Depth</label>
+            <input type="range" id="code-depth" name="depth" min="0.45" max="1.6" step="0.01" value="1">
+            <output>1</output>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-bridge">Bridge Length</label>
+            <input type="range" id="code-bridge" name="bridge" min="0.2" max="0.6" step="0.01" value="0.3">
+            <output>0.3</output>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-tower">Bridge Height</label>
+            <input type="range" id="code-tower" name="tower" min="0.6" max="2" step="0.01" value="1">
+            <output>1</output>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-thrust">Engine Thickness</label>
+            <input type="range" id="code-thrust" name="thrust" min="0.06" max="0.19" step="0.01" value="0.14">
+            <output>0.14</output>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-nacelle">Engine Length</label>
+            <input type="range" id="code-nacelle" name="nacelle" min="0.35" max="0.9" step="0.01" value="0.6">
+            <output>0.6</output>
+          </div>
+          <div data-code-model="warship" hidden>
+            <label class="section-label" for="code-spread">Engine Spacing</label>
+            <input type="range" id="code-spread" name="spread" min="0.5" max="1.1" step="0.01" value="0.8">
+            <output>0.8</output>
+          </div>
+          <div data-code-model="building" hidden>
+            <label class="section-label" for="code-kind">Building Type</label>
+            <select id="code-kind" name="kind">
+              <option value="0" data-usual='{"step": 0.14, "wide": 0.7, "tall": 2.0, "foot": 0.1, "slim": 0.42, "level": 0.3, "around": 0, "side": 0.3}' selected>Crystal Refinery</option>
+              <option value="1" data-usual='{"step": 0.08, "wide": 0.8, "tall": 1.6, "foot": 0.28, "slim": 0.88, "level": 0.25, "around": 4, "side": 0.7}'>Reactor Dome</option>
+              <option value="2" data-usual='{"step": 0.1, "wide": 0.34, "tall": 2.6, "foot": 0.16, "slim": 0.62, "level": 0.55, "around": 3, "side": 0.3}'>Synthesizer Column</option>
+              <option value="3" data-usual='{"step": 0.1, "wide": 0.72, "tall": 1.9, "foot": 0.2, "slim": 0.2, "level": 0.75, "around": 0, "side": 0.5}'>Storage Silo</option>
+              <option value="4" data-usual='{"step": 0.1, "wide": 0.62, "tall": 1.8, "foot": 0.2, "slim": 0.9, "level": 0.62, "around": 0, "side": 0.3}'>Research Lab</option>
+              <option value="5" data-usual='{"step": 0.12, "wide": 0.42, "tall": 2.5, "foot": 0.1, "slim": 0.72, "level": 0.5, "around": 4, "side": 0.6}'>Drilling Rig</option>
+            </select>
+          </div>
+          <div data-code-model="building" hidden>
+            <label class="section-label" for="code-around">Side Units</label>
+            <select id="code-around" name="around">
+              <option selected>0</option>
+              <option>1</option>
+              <option>2</option>
+              <option>3</option>
+              <option>4</option>
+              <option>5</option>
+              <option>6</option>
+            </select>
+          </div>
+          <div data-code-model="building" hidden>
+            <label class="section-label" for="code-step">Platform Height</label>
+            <input type="range" id="code-step" name="step" min="0.04" max="0.3" step="0.01" value="0.14">
+            <output>0.14</output>
+          </div>
+          <div data-code-model="building" hidden>
+            <label class="section-label" for="code-wide">Building Width</label>
+            <input type="range" id="code-wide" name="wide" min="0.2" max="0.95" step="0.01" value="0.7">
+            <output>0.7</output>
+          </div>
+          <div data-code-model="building" hidden>
+            <label class="section-label" for="code-tall">Building Height</label>
+            <input type="range" id="code-tall" name="tall" min="0.6" max="3.6" step="0.01" value="2">
+            <output>2</output>
+          </div>
+          <div data-code-model="building" hidden>
+            <label class="section-label" for="code-foot">Ground Floor Height</label>
+            <input type="range" id="code-foot" name="foot" min="0.05" max="0.6" step="0.01" value="0.1">
+            <output>0.1</output>
+          </div>
+          <div data-code-model="building" hidden>
+            <label class="section-label" for="code-slim">Core Width</label>
+            <input type="range" id="code-slim" name="slim" min="0.15" max="1" step="0.01" value="0.42">
+            <output>0.42</output>
+          </div>
+          <div data-code-model="building" hidden>
+            <label class="section-label" for="code-level">Middle Level</label>
+            <input type="range" id="code-level" name="level" min="0.1" max="0.9" step="0.01" value="0.3">
+            <output>0.3</output>
+          </div>
+          <div data-code-model="building" hidden>
+            <label class="section-label" for="code-side">Side Unit Height</label>
+            <input type="range" id="code-side" name="side" min="0.1" max="1" step="0.01" value="0.3">
+            <output>0.3</output>
+          </div>
+          <div>
+            <label class="section-label" for="code-seed">Seed (plate layout)</label>
+            <input type="text" id="code-seed" placeholder="Random">
+          </div>
+        </div>
+        <p id="code-guessed" style="font-size:11px;opacity:.75;margin:8px 0 0;" hidden></p>
+      </div>
+
       <button class="btn-primary" id="generate-btn" type="button">Generate 3D Mesh (.GLB)</button>
       <div id="error-box" class="err-box" hidden></div>
     </aside>
@@ -955,6 +1355,7 @@ s
           <button type="button" class="tool-btn" data-mat="clay">Tripo Clay</button>
           <button type="button" class="tool-btn" data-mat="normal">Normals</button>
           <button type="button" class="tool-btn" data-mat="hologram">Hologram</button>
+          <button type="button" class="tool-btn" data-mat="voxel">Voxel</button>
         </div>
         <div class="tool-group">
           <button type="button" class="tool-btn" id="btn-wireframe">Wireframe</button>
@@ -966,12 +1367,38 @@ s
 
       <div class="canvas-wrap">
         <div id="viewport-3d"></div>
+        <div id="stage-strip">
+          <button type="button" data-stage-mat="voxel">01 BLOCKOUT</button>
+          <button type="button" data-stage-mat="clay">02 FORMS</button>
+          <button type="button" data-stage-mat="normal">03 DETAIL</button>
+          <button type="button" data-stage-mat="textured">04 PAINT</button>
+          <button type="button" data-stage-mat="textured" data-stage-final>05 FINAL</button>
+        </div>
         <div id="viewport-2d">
           <div class="inspect-card" id="card-source" hidden>
-            <span class="section-label" style="margin:0;">Source / Generated 2D</span>
-            <img id="inspect-source-img" alt="">
+            <span class="section-label" style="margin:0;width:100%;">
+              <span>Source / Generated 2D &amp; Material Mask</span>
+            </span>
+            <div class="matid-stage" id="matid-stage">
+              <img id="inspect-source-img" alt="">
+              <canvas id="matid-canvas"></canvas>
+            </div>
+            <div class="matid-toolbar" id="matid-toolbar">
+              <button type="button" class="mat-swatch active" id="btn-toggle-matid">Mask: On</button>
+              <button type="button" class="mat-swatch active" data-mat-brush="hull"><span class="mat-dot" style="background:#94a3b8;"></span>Hull</button>
+              <button type="button" class="mat-swatch" data-mat-brush="glass"><span class="mat-dot" style="background:#38bdf8;"></span>Glass</button>
+              <button type="button" class="mat-swatch" data-mat-brush="mech"><span class="mat-dot" style="background:#475569;"></span>Mech</button>
+              <button type="button" class="mat-swatch" data-mat-brush="accent"><span class="mat-dot" style="background:#f59e0b;"></span>Accent</button>
+              <button type="button" class="mat-swatch" data-mat-brush="emissive"><span class="mat-dot" style="background:#00f5d4;"></span>Glow</button>
+              <button type="button" class="mat-swatch" data-mat-brush="spin" title="Paint a flat ring or disc; it spins around its own centre in the game"><span class="mat-dot" style="background:#d946ef;"></span>Spin</button>
+              <button type="button" class="mat-swatch" data-mat-brush="erase">Erase</button>
+              <input type="range" id="matid-brush-size" min="4" max="40" value="16" style="width:54px;" title="Brush size">
+              <button type="button" class="mat-swatch" id="btn-auto-matid">Auto</button>
+              <button type="button" class="mat-swatch" id="btn-save-matid">Save</button>
+            </div>
             <button type="button" class="btn-sm btn-deploy" id="btn-convert-2d-to-3d" hidden>Convert This 2D Render to
               3D (.GLB)</button>
+            <button type="button" class="btn-sm btn-deploy" id="btn-rebuild-in-code" hidden>Rebuild in Code</button>
           </div>
           <div class="inspect-card" id="card-rgba" hidden>
             <span class="section-label" style="margin:0;">Isolated Foreground (rembg)</span>
@@ -980,6 +1407,21 @@ s
           <div class="inspect-card" id="card-texture" hidden>
             <span class="section-label" style="margin:0;">Baked UV Albedo Texture</span>
             <img id="inspect-tex-img" alt="">
+          </div>
+          <div class="inspect-card" id="card-2d-normal" hidden>
+            <span class="section-label" style="margin:0;">Normal Map (Tangent)</span>
+            <img id="inspect-normal-img" alt="">
+            <a id="dl-2d-normal" class="btn-sm" href="#" download>Download Normal</a>
+          </div>
+          <div class="inspect-card" id="card-2d-orm" hidden>
+            <span class="section-label" style="margin:0;">ORM (AO · Rough · Metal)</span>
+            <img id="inspect-orm-img" alt="">
+            <a id="dl-2d-orm" class="btn-sm" href="#" download>Download ORM</a>
+          </div>
+          <div class="inspect-card" id="card-2d-emissive" hidden>
+            <span class="section-label" style="margin:0;">Emissive Map (Glow)</span>
+            <img id="inspect-emissive-img" alt="">
+            <a id="dl-2d-emissive" class="btn-sm" href="#" download>Download Emissive</a>
           </div>
         </div>
 
@@ -1034,6 +1476,7 @@ s
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
     import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
+    import { MeshSurfaceSampler } from 'three/addons/math/MeshSurfaceSampler.js';
 
     const $ = (s) => document.querySelector(s);
 
@@ -1047,12 +1490,24 @@ s
       autoRotate: true,
       showGrid: true,
       historyFilter: 'all',
-      selectedSample: null,
       uploadedBase64: null,
       activeItem: null,
       historyItems: [],
       presets: [],
-      samples: [],
+      matidVisible: true,
+      matidBrush: 'hull',
+      matidHasContent: false,
+      matidDirty: false,
+      matidPainting: false,
+    };
+
+    const MATID_COLORS = {
+      hull: 'rgb(148, 163, 184)',
+      glass: 'rgb(56, 189, 248)',
+      mech: 'rgb(71, 85, 105)',
+      accent: 'rgb(245, 158, 11)',
+      emissive: 'rgb(0, 245, 212)',
+      spin: 'rgb(217, 70, 239)',
     };
 
     const container = $('#viewport-3d');
@@ -1065,10 +1520,14 @@ s
     renderer.setSize(container.clientWidth, Math.max(1, container.clientHeight));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.98;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.autoUpdate = false;
     container.appendChild(renderer.domElement);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environmentIntensity = 0.35;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -1076,12 +1535,14 @@ s
     controls.autoRotate = true;
     controls.autoRotateSpeed = 1.6;
 
-    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.55);
+    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.2);
     scene.add(hemiLight);
-    const ambientLight = new THREE.AmbientLight(0xe2e8f0, 0.25);
+    const ambientLight = new THREE.AmbientLight(0xe2e8f0, 0.05);
     scene.add(ambientLight);
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.55);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 5);
     keyLight.position.set(5, 8, 6);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(4096, 4096);
     scene.add(keyLight);
     const fillLight = new THREE.DirectionalLight(0x94a3b8, 0.45);
     fillLight.position.set(-6, 3, -5);
@@ -1199,14 +1660,22 @@ s
     }
 
     function createMaterialForMesh(mesh) {
+      if (state.matMode === 'textured' && mesh?.userData?.ownMaterial) {
+        const own = mesh.userData.ownMaterial.clone();
+        own.wireframe = state.wireframe;
+        return own;
+      }
       if (state.matMode === 'textured') {
         const baked = mesh?.userData?.bakedMap || getArmorTexture();
         const bakedNrm = mesh?.userData?.bakedNormalMap || null;
+        const bakedMetalMap = mesh?.userData?.bakedMetalnessMap || null;
+        const bakedRoughMap = mesh?.userData?.bakedRoughnessMap || null;
+        const bakedEmissiveMap = mesh?.userData?.bakedEmissiveMap || null;
         const matOpts = {
           map: baked,
           color: 0xffffff,
-          metalness: Math.min(0.62, mesh?.userData?.bakedMetalness ?? 0.38),
-          roughness: Math.max(0.38, mesh?.userData?.bakedRoughness ?? 0.48),
+          metalness: bakedMetalMap ? 1.0 : Math.min(0.62, mesh?.userData?.bakedMetalness ?? 0.38),
+          roughness: bakedRoughMap ? 1.0 : Math.max(0.38, mesh?.userData?.bakedRoughness ?? 0.48),
           envMapIntensity: 0.75,
           wireframe: state.wireframe,
           side: THREE.DoubleSide,
@@ -1216,6 +1685,17 @@ s
         } else {
           matOpts.bumpMap = getPanelBumpTexture();
           matOpts.bumpScale = 0.012;
+        }
+        if (bakedMetalMap) {
+          matOpts.metalnessMap = bakedMetalMap;
+        }
+        if (bakedRoughMap) {
+          matOpts.roughnessMap = bakedRoughMap;
+        }
+        if (bakedEmissiveMap) {
+          matOpts.emissiveMap = bakedEmissiveMap;
+          matOpts.emissive = 0xffffff;
+          matOpts.emissiveIntensity = 1.25;
         }
         return new THREE.MeshStandardMaterial(matOpts);
       }
@@ -1330,22 +1810,89 @@ s
 
     function applyMaterialToModel() {
       modelGroup.traverse((child) => {
-        if (child.isMesh) {
+        if (child.isMesh && !child.userData.keepMaterial) {
           if (child.material && child.material.dispose) child.material.dispose();
           child.material = createMaterialForMesh(child);
         }
       });
+      showVoxels(state.matMode === 'voxel');
+      castShadows();
+    }
+
+    function castShadows() {
+      modelGroup.traverse((child) => {
+        if (!child.isMesh) return;
+        child.castShadow = !child.material.transparent;
+        child.receiveShadow = true;
+      });
+      const { center, radius } = new THREE.Box3().setFromObject(modelGroup).getBoundingSphere(new THREE.Sphere());
+      if (!(radius > 0)) return;
+      keyLight.position.sub(keyLight.target.position).setLength(radius * 3).add(center);
+      keyLight.target.position.copy(center);
+      keyLight.target.updateMatrixWorld();
+      const { camera: frame, mapSize } = keyLight.shadow;
+      Object.assign(frame, { left: -radius, right: radius, top: radius, bottom: -radius, near: radius, far: radius * 5 });
+      frame.updateProjectionMatrix();
+      keyLight.shadow.normalBias = (3 * radius) / mapSize.x;
+      renderer.shadowMap.needsUpdate = true;
+    }
+
+    let voxelMesh = null;
+
+    function buildVoxels() {
+      modelGroup.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(modelGroup);
+      if (box.isEmpty()) return null;
+      const size = box.getSize(new THREE.Vector3());
+      const cell = Math.max(size.x, size.y, size.z) / 56;
+      const cells = new Map();
+      const p = new THREE.Vector3();
+      modelGroup.traverse((child) => {
+        if (!child.isMesh || !child.geometry?.getAttribute('position')) return;
+        const sampler = new MeshSurfaceSampler(child).build();
+        const count = Math.min(60000, child.geometry.getAttribute('position').count * 4);
+        for (let i = 0; i < count; i++) {
+          sampler.sample(p);
+          child.localToWorld(p);
+          modelGroup.worldToLocal(p);
+          const key = `${Math.floor(p.x / cell)},${Math.floor(p.y / cell)},${Math.floor(p.z / cell)}`;
+          cells.set(key, true);
+        }
+      });
+      const mesh = new THREE.InstancedMesh(
+        new THREE.BoxGeometry(cell * 0.94, cell * 0.94, cell * 0.94),
+        new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.05, roughness: 0.7 }),
+        cells.size
+      );
+      const m = new THREE.Matrix4();
+      let i = 0;
+      for (const key of cells.keys()) {
+        const [x, y, z] = key.split(',').map(Number);
+        mesh.setMatrixAt(i++, m.makeTranslation((x + 0.5) * cell, (y + 0.5) * cell, (z + 0.5) * cell));
+      }
+      mesh.userData.keepMaterial = true;
+      mesh.userData.voxel = true;
+      return mesh;
+    }
+
+    function showVoxels(on) {
+      if (on && !voxelMesh) {
+        voxelMesh = buildVoxels();
+        if (voxelMesh) modelGroup.add(voxelMesh);
+      }
+      modelGroup.children.forEach((c) => {
+        c.visible = c === voxelMesh ? on : !on;
+      });
     }
 
     function clearModel() {
+      voxelMesh = null;
       while (modelGroup.children.length > 0) {
         const obj = modelGroup.children[0];
         modelGroup.remove(obj);
         obj.traverse((c) => {
-          if (c.isMesh) {
-            c.geometry?.dispose();
-            c.material?.dispose();
-          }
+          if (c.isMesh) c.geometry?.dispose();
+          if (c.isMesh || c.isSprite) c.material?.dispose();
         });
       }
     }
@@ -1399,6 +1946,14 @@ s
         (gltf) => {
           const root = gltf.scene;
           root.traverse((child) => {
+            if (child.isMesh && /^(glass|cockpit)/.test(child.name || child.parent?.name || '')) {
+              child.userData.keepMaterial = true;
+              return;
+            }
+            if (child.isMesh && /^(fittings|windows|nozzle_glow|probe|satellite|beacons|iris|emitter|turret|building|plasma)/.test(child.name || child.parent?.name || '')) {
+              child.userData.ownMaterial = child.material;
+              return;
+            }
             if (child.isMesh && child.geometry) {
               const embeddedMap = child.material?.map || null;
               if (embeddedMap) {
@@ -1408,6 +1963,19 @@ s
               const embeddedNrm = child.material?.normalMap || null;
               if (embeddedNrm) {
                 child.userData.bakedNormalMap = embeddedNrm;
+              }
+              const embeddedMetalMap = child.material?.metalnessMap || null;
+              if (embeddedMetalMap) {
+                child.userData.bakedMetalnessMap = embeddedMetalMap;
+              }
+              const embeddedRoughMap = child.material?.roughnessMap || null;
+              if (embeddedRoughMap) {
+                child.userData.bakedRoughnessMap = embeddedRoughMap;
+              }
+              const embeddedEmissiveMap = child.material?.emissiveMap || null;
+              if (embeddedEmissiveMap) {
+                embeddedEmissiveMap.colorSpace = THREE.SRGBColorSpace;
+                child.userData.bakedEmissiveMap = embeddedEmissiveMap;
               }
               if (typeof child.material?.metalness === 'number') {
                 child.userData.bakedMetalness = child.material.metalness;
@@ -1432,18 +2000,19 @@ s
           modelGroup.add(root);
           applyMaterialToModel();
           fitCameraToModel();
+          shipRig = rigShip(root);
 
           if (fallbackTextureUrl) {
             let missingMap = false;
             root.traverse((c) => {
-              if (c.isMesh && !c.userData.bakedMap) missingMap = true;
+              if (c.isMesh && !c.userData.bakedMap && !c.userData.keepMaterial && !c.userData.ownMaterial) missingMap = true;
             });
             if (missingMap) {
               textureLoader.load(fallbackTextureUrl, (tex) => {
                 tex.colorSpace = THREE.SRGBColorSpace;
                 tex.flipY = false;
                 root.traverse((c) => {
-                  if (c.isMesh && !c.userData.bakedMap) c.userData.bakedMap = tex;
+                  if (c.isMesh && !c.userData.bakedMap && !c.userData.keepMaterial) c.userData.bakedMap = tex;
                 });
                 applyMaterialToModel();
               });
@@ -1470,21 +2039,114 @@ s
       );
     }
 
+    let shipRig = null;
+    const shipClock = new THREE.Clock();
+    let engineGlowTexture = null;
+    let engineFlameFade = null;
+    let engineFlameGeometry = null;
+
+    function gradientTexture(w, h, paint) {
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = paint(ctx);
+      ctx.fillRect(0, 0, w, h);
+      return new THREE.CanvasTexture(canvas);
+    }
+
+    function engineFlameParts() {
+      if (!engineFlameGeometry) {
+        engineFlameGeometry = new THREE.ConeGeometry(0.7, 2.4, 20, 1, true);
+        engineFlameGeometry.rotateX(-Math.PI / 2);
+        engineFlameGeometry.translate(0, 0, -1.2);
+        engineFlameFade = gradientTexture(4, 64, (ctx) => {
+          const g = ctx.createLinearGradient(0, 0, 0, 64);
+          g.addColorStop(0, '#000');
+          g.addColorStop(1, '#fff');
+          return g;
+        });
+        engineGlowTexture = gradientTexture(64, 64, (ctx) => {
+          const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+          g.addColorStop(0, 'rgba(255,255,255,1)');
+          g.addColorStop(0.35, 'rgba(255,255,255,0.55)');
+          g.addColorStop(1, 'rgba(255,255,255,0)');
+          return g;
+        });
+      }
+      return { geometry: engineFlameGeometry, fade: engineFlameFade, glow: engineGlowTexture };
+    }
+
+    function rigShip(root) {
+      const spin = root.getObjectByName('spin');
+      const engines = [];
+      root.traverse((o) => {
+        if (/^engine_\d+$/.test(o.name)) engines.push(o);
+      });
+      const parts = engines.length ? engineFlameParts() : null;
+      const flames = engines.map((engine) => {
+        const flame = new THREE.Mesh(parts.geometry, new THREE.MeshBasicMaterial({
+          color: 0x66ccff,
+          alphaMap: parts.fade,
+          transparent: true,
+          opacity: 0.6,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        }));
+        flame.userData.keepMaterial = true;
+        const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: parts.glow,
+          color: 0x66ccff,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        }));
+        glow.scale.setScalar(2.6);
+        engine.add(flame, glow);
+        return { flame, glow };
+      });
+      return { root, spin, spinBase: spin?.quaternion.clone(), flames };
+    }
+
+    const spinTurn = new THREE.Quaternion();
+    const spinAxis = new THREE.Vector3(0, 0, 1);
+
+    function animateShip(t) {
+      if (!shipRig || !shipRig.root.parent) return;
+      if (shipRig.spin) {
+        shipRig.spin.quaternion.copy(shipRig.spinBase).multiply(spinTurn.setFromAxisAngle(spinAxis, t * 0.4));
+        renderer.shadowMap.needsUpdate = true;
+      }
+      shipRig.flames.forEach(({ flame, glow }, i) => {
+        const flicker = 0.85 + 0.15 * Math.sin(t * 23 + i * 1.7) + 0.06 * Math.sin(t * 61 + i);
+        flame.scale.set(1, 1, flicker);
+        flame.material.opacity = 0.45 + 0.2 * flicker;
+        glow.scale.setScalar(2.4 + 0.4 * flicker);
+      });
+      const pulse = 1 + 0.35 * Math.sin(t * 2.2);
+      shipRig.root.traverse((o) => {
+        if (!o.isMesh || !(o.material?.emissiveMap || /^cockpit_screens/.test(o.name))) return;
+        o.material.userData.baseEmissive ??= o.material.emissiveIntensity;
+        o.material.emissiveIntensity = o.material.userData.baseEmissive * pulse;
+      });
+    }
+
     function animate() {
       requestAnimationFrame(animate);
+      animateShip(shipClock.getElapsedTime());
       controls.autoRotate = state.autoRotate;
       controls.update();
       renderer.render(scene, camera);
     }
     animate();
 
-    window.addEventListener('resize', () => {
+    new ResizeObserver(() => {
       const w = container.clientWidth;
       const h = Math.max(1, container.clientHeight);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
-    });
+    }).observe(container);
 
     function showError(msg) {
       const box = $('#error-box');
@@ -1503,14 +2165,48 @@ s
       $('#generate-btn').disabled = active;
     }
 
+    const engineSelect = $('#engine-3d');
+    const singleViewName = engineSelect.querySelector('[value="hunyuan_sf3d"]').textContent;
+
+    function multiView(item = state.activeItem) {
+      if (!$('#rear-view').checked || (state.mode === 'img23d' && state.uploadedBase64)) return false;
+      if (state.mode !== 'img23d' || !item) return true;
+      const drawing = state.historyItems.find((i) => i.url && i.url === (item.source_image_url || item.url));
+      return Boolean(drawing?.rear_url || drawing?.side_url || item.rear_rgba_url || item.side_rgba_url);
+    }
+
+    function syncEngineList() {
+      const views = multiView();
+      const unavailable = {
+        hunyuan2_sf3d: views,
+        hunyuan_pbr: views,
+        blueprint_mv: state.mode === 'txt23d',
+      };
+      for (const option of engineSelect.options) {
+        option.hidden = option.disabled = Boolean(unavailable[option.value]);
+        if (option.value === 'hunyuan_sf3d') {
+          option.textContent = views ? 'Hunyuan3D-2mv + SF3D paint (multi-view · 4–6 min)' : singleViewName;
+        }
+      }
+      if (engineSelect.selectedOptions[0].disabled) {
+        engineSelect.value = engineSelect.value === 'blueprint_mv' ? 'trellis2' : 'hunyuan_sf3d';
+      }
+    }
+    $('#rear-view').addEventListener('change', syncEngineList);
+    syncEngineList();
+
     function switchMode(mode) {
       state.mode = mode;
       document.querySelectorAll('#mode-tabs button').forEach((b) => {
         b.classList.toggle('active', b.dataset.mode === mode);
       });
-      $('#prompt-section').hidden = false;
+      $('#prompt-section').hidden = mode === 'code';
+      $('#material-regions-card').hidden = mode === 'code';
+      $('#code-params').hidden = mode !== 'code';
       $('#image-section').hidden = mode !== 'img23d';
-      $('#mesh-params').hidden = mode === 'txt2img';
+      $('#mesh-params').hidden = mode === 'txt2img' || mode === 'code';
+      $('#view-params').hidden = mode === 'code';
+      syncEngineList();
       $('#img-params').hidden = mode !== 'txt2img';
       $('#isolate-wrap').style.display = mode === 'txt23d' ? 'flex' : 'none';
 
@@ -1519,9 +2215,101 @@ s
           ? 'Generate 3D Mesh (.GLB)'
           : mode === 'txt23d'
             ? 'Generate 2D → 3D (.GLB)'
+            : mode === 'code'
+            ? 'Build in Code (.GLB)'
             : 'Generate Image / Texture (.PNG)';
       $('#generate-btn').textContent = btnText;
     }
+
+    function getMaterialRegions() {
+      return {
+        hull: $('#mat-hull').value,
+        cockpit: $('#mat-cockpit').value,
+        thruster: $('#mat-thruster').value,
+        accent: $('#mat-accent').value,
+        plating: $('#ship-plating').checked,
+      };
+    }
+
+    const matidCanvas = $('#matid-canvas');
+    const matidCtx = matidCanvas.getContext('2d');
+    const inspectSourceImg = $('#inspect-source-img');
+
+    function syncMatidCanvasBox() {
+      const stage = $('#matid-stage');
+      const sw = stage.clientWidth;
+      const sh = stage.clientHeight;
+      if (!sw || !sh) return;
+      const nw = inspectSourceImg.naturalWidth || 512;
+      const nh = inspectSourceImg.naturalHeight || 512;
+      const scale = Math.min(sw / nw, sh / nh);
+      const dw = Math.max(1, Math.round(nw * scale));
+      const dh = Math.max(1, Math.round(nh * scale));
+      const dx = Math.round((sw - dw) * 0.5);
+      const dy = Math.round((sh - dh) * 0.5);
+      matidCanvas.style.left = `${dx}px`;
+      matidCanvas.style.top = `${dy}px`;
+      matidCanvas.style.width = `${dw}px`;
+      matidCanvas.style.height = `${dh}px`;
+      matidCanvas.hidden = !state.matidVisible;
+    }
+
+    function clearMatidCanvas() {
+      const nw = inspectSourceImg.naturalWidth || 512;
+      const nh = inspectSourceImg.naturalHeight || 512;
+      matidCanvas.width = nw;
+      matidCanvas.height = nh;
+      matidCtx.clearRect(0, 0, nw, nh);
+      state.matidHasContent = false;
+      state.matidDirty = false;
+      syncMatidCanvasBox();
+    }
+
+    function drawMatidFromSrc(src) {
+      if (!src) {
+        clearMatidCanvas();
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        const w = img.naturalWidth || 512;
+        const h = img.naturalHeight || 512;
+        matidCanvas.width = w;
+        matidCanvas.height = h;
+        matidCtx.clearRect(0, 0, w, h);
+        matidCtx.imageSmoothingEnabled = false;
+        matidCtx.drawImage(img, 0, 0, w, h);
+        state.matidHasContent = true;
+        state.matidDirty = false;
+        syncMatidCanvasBox();
+      };
+      img.src = src + (src.startsWith('data:') ? '' : `?t=${Date.now()}`);
+    }
+
+    function paintMatidAt(e) {
+      const rect = matidCanvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const x = ((e.clientX - rect.left) / rect.width) * matidCanvas.width;
+      const y = ((e.clientY - rect.top) / rect.height) * matidCanvas.height;
+      const radius = (Number($('#matid-brush-size').value) || 16) * (matidCanvas.width / 512);
+      matidCtx.save();
+      if (state.matidBrush === 'erase') {
+        matidCtx.globalCompositeOperation = 'destination-out';
+        matidCtx.fillStyle = 'rgba(0,0,0,1)';
+      } else {
+        matidCtx.globalCompositeOperation = 'source-over';
+        matidCtx.fillStyle = MATID_COLORS[state.matidBrush] || MATID_COLORS.hull;
+      }
+      matidCtx.beginPath();
+      matidCtx.arc(x, y, Math.max(1, radius), 0, Math.PI * 2);
+      matidCtx.fill();
+      matidCtx.restore();
+      state.matidHasContent = true;
+      state.matidDirty = true;
+    }
+
+    inspectSourceImg.addEventListener('load', syncMatidCanvasBox);
+    window.addEventListener('resize', syncMatidCanvasBox);
 
     function setViewMode(view) {
       state.viewMode = view;
@@ -1529,16 +2317,45 @@ s
         b.classList.toggle('active', b.dataset.view === view);
       });
       $('#viewport-2d').classList.toggle('visible', view === '2d');
+      if (view === '2d') requestAnimationFrame(syncMatidCanvasBox);
+    }
+
+    function update2dPbrCards(item, bustCache = false) {
+      const show2d = Boolean(item && !item.glb_url);
+      const suffix = bustCache ? `?t=${Date.now()}` : '';
+      const specs = [
+        ['#card-2d-normal', '#inspect-normal-img', '#dl-2d-normal', show2d ? item.normal_url : null],
+        ['#card-2d-orm', '#inspect-orm-img', '#dl-2d-orm', show2d ? item.orm_url : null],
+        ['#card-2d-emissive', '#inspect-emissive-img', '#dl-2d-emissive', show2d ? item.emissive_url : null],
+      ];
+      for (const [cardSel, imgSel, dlSel, url] of specs) {
+        const card = $(cardSel);
+        const img = $(imgSel);
+        const dl = $(dlSel);
+        if (url) {
+          card.hidden = false;
+          img.src = url + suffix;
+          dl.href = url + '?dl=1';
+        } else {
+          card.hidden = true;
+          img.removeAttribute('src');
+          dl.href = '#';
+        }
+      }
     }
 
     function clearActiveSelection() {
       state.activeItem = null;
+      syncEngineList();
       clearModel();
+      clearMatidCanvas();
+      update2dPbrCards(null);
       $('#card-source').hidden = true;
       $('#card-rgba').hidden = true;
       $('#card-texture').hidden = true;
       $('#pip-preview').hidden = true;
       $('#btn-convert-2d-to-3d').hidden = true;
+      $('#btn-rebuild-in-code').hidden = true;
       $('#inspect-source-img').removeAttribute('src');
       $('#pip-source').removeAttribute('src');
       $('#inspect-rgba-img').removeAttribute('src');
@@ -1561,6 +2378,7 @@ s
 
     function selectActiveItem(item) {
       state.activeItem = item;
+      syncEngineList();
       const has3d = Boolean(item.glb_url);
       const srcImg = item.source_image_url || item.url || item.image_url;
       const rgbaImg = item.rgba_image_url;
@@ -1572,12 +2390,16 @@ s
         $('#pip-source').src = srcImg;
         $('#pip-preview').hidden = !has3d;
         $('#btn-convert-2d-to-3d').hidden = has3d;
+        $('#btn-rebuild-in-code').hidden = false;
+        drawMatidFromSrc(item.matid_url || null);
       } else {
         $('#card-source').hidden = true;
         $('#pip-preview').hidden = true;
         $('#btn-convert-2d-to-3d').hidden = true;
+        $('#btn-rebuild-in-code').hidden = true;
         $('#inspect-source-img').removeAttribute('src');
         $('#pip-source').removeAttribute('src');
+        clearMatidCanvas();
       }
 
       if (rgbaImg) {
@@ -1604,6 +2426,8 @@ s
         $('#pip-texture').removeAttribute('src');
       }
 
+      update2dPbrCards(item);
+
       $('#dl-glb').hidden = !item.glb_url;
       if (item.glb_url) $('#dl-glb').href = item.glb_url + '?dl=1';
 
@@ -1616,8 +2440,10 @@ s
 
       $('#btn-rerender').hidden = false;
       $('#btn-delete-active').hidden = false;
-      $('#ogame-ship-select').hidden = !has3d;
-      $('#btn-deploy-ogame').hidden = !has3d;
+      const fitsShipSlot = has3d && item.code?.model !== 'turret';
+      $('#ogame-ship-select').hidden = !fitsShipSlot;
+      $('#btn-deploy-ogame').hidden = !fitsShipSlot;
+      if (item.code?.model === 'probe') $('#ogame-ship-select').value = 'espionageProbe';
 
       if (has3d) {
         setViewMode('3d');
@@ -1628,7 +2454,9 @@ s
       <span>BOUNDS <b>${(item.extents || []).join('×')}</b></span>
       <span>TIME <b>${item.seconds ?? '—'}s</b></span>
       <span>SEED <b>${item.seed ?? '—'}</b></span>
+      <span>ENGINE <b id="telemetry-engine"></b></span>
     `;
+        $('#telemetry-engine').textContent = item.engine || '—';
       } else {
         setViewMode('2d');
         $('#telemetry-stats').innerHTML = `
@@ -1663,7 +2491,7 @@ s
             ? `${(item.faces || 0).toLocaleString()} tris · ${item.seconds || 0}s`
             : `${item.width}×${item.height} · ${item.seconds || 0}s`;
 
-          const titleText = String(item.prompt || item.name || item.id || '');
+          const titleText = String(item.title || item.prompt || item.name || item.id || '');
           card.title = titleText;
           card.innerHTML = `
         <div class="hist-thumb">
@@ -1695,6 +2523,7 @@ s
 
     async function deleteItem(item) {
       if (!item?.id) return;
+      if (!window.confirm('Delete this asset and all of its files?')) return;
       try {
         const res = await fetch('/api/delete', {
           method: 'POST',
@@ -1737,6 +2566,7 @@ s
 
     function rerenderItem(item) {
       if (!item) return;
+      if (item.code) return runGeneration('/api/build-in-code', item.code, 'Building in code');
       if (item.prompt) $('#prompt-input').value = item.prompt;
       if (item.glb_url) {
         if (item.source_image_url) {
@@ -1744,6 +2574,8 @@ s
             '/api/image-to-3d',
             {
               source_url: item.source_image_url,
+              matid_url: item.matid_url || undefined,
+              material_regions: getMaterialRegions(),
               prompt: item.prompt || '',
               steps: Number($('#steps-3d').value),
               octree_resolution: Number($('#octree-res').value),
@@ -1751,6 +2583,10 @@ s
               engine_3d: $('#engine-3d').value,
               seed: '',
               remove_bg: $('#remove-bg').checked,
+              skeleton_guide: $('#skeleton-guide').checked,
+              refit: $('#refit').checked,
+              build_hull: $('#build-hull').checked,
+              rear_view: multiView(item),
             },
             'Re-rendering 3D asset'
           );
@@ -1760,6 +2596,12 @@ s
             {
               prompt: item.prompt || $('#prompt-input').value.trim(),
               auto_isolate_prompt: $('#auto-isolate').checked,
+              rear_view: $('#rear-view').checked && !['sf3d', 'trellis2'].includes($('#engine-3d').value),
+              ship_skeleton: $('#ship-skeleton').value,
+              skeleton_guide: $('#skeleton-guide').checked,
+              refit: $('#refit').checked,
+              build_hull: $('#build-hull').checked,
+              material_regions: getMaterialRegions(),
               steps_3d: Number($('#steps-3d').value),
               octree_resolution: Number($('#octree-res').value),
               target_faces: Number($('#target-faces').value),
@@ -1780,6 +2622,9 @@ s
             steps: Number($('#steps-2d').value),
             seed: '',
             anatomy_guard: $('#anatomy-guard').checked,
+            rear_view: $('#rear-view').checked && !['sf3d', 'trellis2'].includes($('#engine-3d').value),
+            ship_skeleton: $('#ship-skeleton').value,
+            material_regions: getMaterialRegions(),
           },
           'Re-rendering 2D image'
         );
@@ -1793,21 +2638,6 @@ s
       if (selectFirst && state.historyItems.length > 0 && !state.activeItem) {
         selectActiveItem(state.historyItems[0]);
       }
-    }
-
-    function selectSampleByName(name) {
-      const found = state.samples.find((s) => s.name === name);
-      if (!found) return;
-      state.selectedSample = found;
-      state.uploadedBase64 = null;
-      document.querySelectorAll('.sample-thumb').forEach((x) => {
-        x.classList.toggle('selected', x.dataset.sample === name);
-      });
-      $('#upload-preview').src = found.url;
-      $('#upload-preview').hidden = false;
-      $('#dropzone-text').textContent = `Selected sample: ${found.name}`;
-      const matchedPreset = state.presets.find((p) => p.sample_name === found.name);
-      $('#prompt-input').value = matchedPreset ? matchedPreset.prompt : found.label;
     }
 
     function renderPresets() {
@@ -1839,9 +2669,7 @@ s
           btn.onclick = () => {
             state.activePresetTitle = p.title;
             $('#prompt-input').value = p.prompt;
-            if (p.sample_name) {
-              selectSampleByName(p.sample_name);
-            } else if (state.mode === 'img23d') {
+            if (state.mode === 'img23d' && !state.uploadedBase64) {
               switchMode(p.category === 'Textures' ? 'txt2img' : 'txt23d');
             }
             renderPresets();
@@ -1859,9 +2687,9 @@ s
       $('#status-hunyuan').classList.toggle('active', data.hunyuan_loaded);
       $('#status-sf3d').classList.toggle('active', Boolean(data.sf3d_loaded));
       state.presets = data.presets || [];
-      state.samples = data.samples || [];
 
       const shipSelect = $('#ogame-ship-select');
+      const chosenShip = shipSelect.value || (state.activeItem?.code?.model === 'probe' ? 'espionageProbe' : '');
       shipSelect.replaceChildren(
         ...(data.ogame_ship_types || []).map((ship) => {
           const opt = document.createElement('option');
@@ -1871,24 +2699,9 @@ s
         })
       );
 
-      renderPresets();
+      if (chosenShip) shipSelect.value = chosenShip;
 
-      const sampleStrip = $('#sample-strip');
-      sampleStrip.replaceChildren(
-        ...state.samples.map((s, idx) => {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'sample-thumb';
-          btn.dataset.sample = s.name;
-          btn.title = s.label;
-          btn.innerHTML = `<img src="${s.url}" alt="${s.label}">`;
-          btn.onclick = () => selectSampleByName(s.name);
-          if (idx === 0 && !state.selectedSample && !state.uploadedBase64) {
-            selectSampleByName(s.name);
-          }
-          return btn;
-        })
-      );
+      renderPresets();
     }
 
     function handleFile(file) {
@@ -1896,8 +2709,7 @@ s
       const reader = new FileReader();
       reader.onload = () => {
         state.uploadedBase64 = reader.result;
-        state.selectedSample = null;
-        document.querySelectorAll('.sample-thumb').forEach((x) => x.classList.remove('selected'));
+        syncEngineList();
         $('#upload-preview').src = state.uploadedBase64;
         $('#upload-preview').hidden = false;
         $('#dropzone-text').textContent = `Loaded: ${file.name}`;
@@ -1931,7 +2743,17 @@ s
       b.addEventListener('click', () => {
         state.matMode = b.dataset.mat;
         document.querySelectorAll('#shader-group button').forEach((x) => x.classList.toggle('active', x === b));
+        document.querySelectorAll('#stage-strip button').forEach((x) => x.classList.toggle('active', x.dataset.stageMat === b.dataset.mat && !x.hasAttribute('data-stage-final')));
         applyMaterialToModel();
+      });
+    });
+
+    document.querySelectorAll('#stage-strip button').forEach((b) => {
+      b.addEventListener('click', () => {
+        document.querySelector(`#shader-group [data-mat="${b.dataset.stageMat}"]`).click();
+        const final = b.hasAttribute('data-stage-final');
+        if (state.autoRotate !== final) $('#btn-rotate').click();
+        document.querySelectorAll('#stage-strip button').forEach((x) => x.classList.toggle('active', x === b));
       });
     });
 
@@ -1992,8 +2814,35 @@ s
       }
     }
 
+    const CODE_COLOURS = { probe: { paint: '#961e1a' }, satellite: { paint: '#961e1a' }, warship: { paint: '#961e1a', body: '#969aa0' }, turret: { paint: '#9b3cff', body: '#484e57', base: '#484e57' }, building: { paint: '#28dcd2', body: '#969aa0', base: '#969aa0' } };
+
+    $('#code-params').addEventListener('input', (e) => {
+      if (e.target.type === 'range') e.target.nextElementSibling.value = e.target.value;
+    });
+
+    $('#code-model').addEventListener('change', (e) => {
+      $('#code-guessed').hidden = true;
+      document.querySelectorAll('[data-code-model]').forEach((field) => { field.hidden = !field.dataset.codeModel.split(' ').includes(e.target.value); });
+      for (const [name, colour] of Object.entries(CODE_COLOURS[e.target.value])) {
+        const field = $(`#code-${name}`);
+        if (Object.values(CODE_COLOURS).some((usual) => usual[name] === field.value)) field.value = colour;
+      }
+    });
+
+    $('#code-kind').addEventListener('change', (e) => {
+      for (const [name, value] of Object.entries(JSON.parse(e.target.selectedOptions[0].dataset.usual))) {
+        const field = $(`#code-${name}`);
+        field.value = value;
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+
     $('#generate-btn').addEventListener('click', () => {
-      if (state.mode === 'img23d') {
+      if (state.mode === 'code') {
+        const model = $('#code-model').value;
+        const options = Object.fromEntries([...document.querySelectorAll(`[data-code-model~="${model}"] [name]`)].map((field) => [field.name, field.value]));
+        runGeneration('/api/build-in-code', { model, paint: $('#code-paint').value, seed: $('#code-seed').value.trim(), ...options }, 'Building in code');
+      } else if (state.mode === 'img23d') {
         const engine3d = $('#engine-3d').value;
         const payload = {
           steps: Number($('#steps-3d').value),
@@ -2002,27 +2851,29 @@ s
           engine_3d: engine3d,
           seed: $('#seed-3d').value.trim(),
           remove_bg: $('#remove-bg').checked,
+              skeleton_guide: $('#skeleton-guide').checked,
+              refit: $('#refit').checked,
+              build_hull: $('#build-hull').checked,
+          rear_view: multiView(),
+          material_regions: getMaterialRegions(),
         };
         if (state.uploadedBase64) {
           payload.image_base64 = state.uploadedBase64;
           payload.prompt = $('#prompt-input').value.trim();
-        } else if (state.selectedSample) {
-          payload.sample_name = state.selectedSample.name;
-          payload.prompt = $('#prompt-input').value.trim() || state.selectedSample.label;
         }
-        const label =
-          engine3d === 'sf3d'
-            ? 'Running rembg + SF3D 3.75G'
-            : engine3d === 'hunyuan_sf3d'
-              ? 'Running Hunyuan3D-2mini + SF3D AI Paint'
-              : 'Running Hunyuan3D-2mini + Sci-Fi Atlas';
-        runGeneration('/api/image-to-3d', payload, label);
+        runGeneration('/api/image-to-3d', payload, `Running ${engineSelect.selectedOptions[0].textContent}`);
       } else if (state.mode === 'txt23d') {
         runGeneration(
           '/api/text-to-3d',
           {
             prompt: $('#prompt-input').value.trim(),
             auto_isolate_prompt: $('#auto-isolate').checked,
+            rear_view: $('#rear-view').checked && !['sf3d', 'trellis2'].includes($('#engine-3d').value),
+            ship_skeleton: $('#ship-skeleton').value,
+            skeleton_guide: $('#skeleton-guide').checked,
+            refit: $('#refit').checked,
+              build_hull: $('#build-hull').checked,
+            material_regions: getMaterialRegions(),
             steps_3d: Number($('#steps-3d').value),
             octree_resolution: Number($('#octree-res').value),
             target_faces: Number($('#target-faces').value),
@@ -2042,9 +2893,140 @@ s
             steps: Number($('#steps-2d').value),
             seed: $('#seed-2d').value.trim(),
             anatomy_guard: $('#anatomy-guard').checked,
+            rear_view: $('#rear-view').checked && !['sf3d', 'trellis2'].includes($('#engine-3d').value),
+            ship_skeleton: $('#ship-skeleton').value,
+            material_regions: getMaterialRegions(),
           },
           'Running Z-Image Turbo INT8'
         );
+      }
+    });
+
+    matidCanvas.addEventListener('pointerdown', (e) => {
+      if (!state.matidVisible) return;
+      state.matidPainting = true;
+      matidCanvas.setPointerCapture(e.pointerId);
+      paintMatidAt(e);
+    });
+    matidCanvas.addEventListener('pointermove', (e) => {
+      if (state.matidPainting) paintMatidAt(e);
+    });
+    matidCanvas.addEventListener('pointerup', () => {
+      state.matidPainting = false;
+    });
+    matidCanvas.addEventListener('pointercancel', () => {
+      state.matidPainting = false;
+    });
+
+    $('#btn-toggle-matid').addEventListener('click', () => {
+      state.matidVisible = !state.matidVisible;
+      $('#btn-toggle-matid').classList.toggle('active', state.matidVisible);
+      $('#btn-toggle-matid').textContent = state.matidVisible ? 'Mask: On' : 'Mask: Off';
+      matidCanvas.hidden = !state.matidVisible;
+    });
+
+    document.querySelectorAll('[data-mat-brush]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.matidBrush = b.dataset.matBrush;
+        document.querySelectorAll('[data-mat-brush]').forEach((x) => x.classList.toggle('active', x === b));
+      });
+    });
+
+    $('#btn-auto-matid').addEventListener('click', async () => {
+      if (!state.activeItem) return;
+      const src = state.activeItem.source_image_url || state.activeItem.url || state.activeItem.image_url;
+      if (!src) return;
+      const btn = $('#btn-auto-matid');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/auto-matid', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ source_url: src, id: state.activeItem.id, material_regions: getMaterialRegions() }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Auto mask failed');
+        if (data.matid_url) state.activeItem.matid_url = data.matid_url;
+        if ('normal_url' in data) state.activeItem.normal_url = data.normal_url;
+        if ('orm_url' in data) state.activeItem.orm_url = data.orm_url;
+        if ('emissive_url' in data) state.activeItem.emissive_url = data.emissive_url;
+        update2dPbrCards(state.activeItem, true);
+        drawMatidFromSrc(data.matid_base64);
+      } catch (err) {
+        showError(err.message || String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('#btn-save-matid').addEventListener('click', async () => {
+      if (!state.activeItem?.id || !state.matidHasContent) return;
+      const btn = $('#btn-save-matid');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/save-matid', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: state.activeItem.id,
+            matid_base64: matidCanvas.toDataURL('image/png'),
+            material_regions: getMaterialRegions(),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Save mask failed');
+        state.activeItem.matid_url = data.matid_url;
+        if ('normal_url' in data) state.activeItem.normal_url = data.normal_url;
+        if ('orm_url' in data) state.activeItem.orm_url = data.orm_url;
+        if ('emissive_url' in data) state.activeItem.emissive_url = data.emissive_url;
+        update2dPbrCards(state.activeItem, true);
+        state.matidDirty = false;
+        btn.textContent = 'Saved';
+        setTimeout(() => {
+          btn.textContent = 'Save';
+        }, 1400);
+      } catch (err) {
+        showError(err.message || String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('#btn-rebuild-in-code').addEventListener('click', async () => {
+      const item = state.activeItem;
+      if (!item) return;
+      if ($('#generate-btn').disabled) return showError('Another generation is still running.');
+      showError('');
+      setLoading(true, 'Measuring the drawing (usually under 20 s)...');
+      try {
+        const res = await fetch('/api/read-code-recipe', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ source_url: item.source_image_url || item.url || item.image_url, prompt: item.prompt || '' }),
+        });
+        const recipe = await res.json();
+        setLoading(false);
+        if (!res.ok) throw new Error(recipe.error || 'Could not read the drawing');
+        switchMode('code');
+        $('#code-model').value = recipe.model;
+        $('#code-model').dispatchEvent(new Event('change', { bubbles: true }));
+        for (const [name, value] of Object.entries(recipe.options)) {
+          const field = $(`#code-${name}`);
+          field.value = value;
+          field.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const labels = (names) => names.map((name) => $(`label[for="code-${name}"]`).textContent).join(', ');
+        $('#code-guessed').textContent = [
+          recipe.unnamed && `No prompt with this drawing, taken for a ${recipe.model}.`,
+          recipe.guessed.length && `Not clear in the drawing, estimated or left at the default: ${labels(recipe.guessed)}.`,
+          recipe.limited.length && `Beyond what the builder can make, nearest value used: ${labels(recipe.limited)}.`,
+        ].filter(Boolean).join(' ');
+        $('#code-guessed').hidden = !$('#code-guessed').textContent;
+        $('#code-seed').value = '';
+        $('#generate-btn').click();
+      } catch (err) {
+        setLoading(false);
+        showError(err.message || String(err));
       }
     });
 
@@ -2052,20 +3034,25 @@ s
       if (!state.activeItem) return;
       const src = state.activeItem.url || state.activeItem.source_image_url;
       if (!src) return;
-      runGeneration(
-        '/api/image-to-3d',
-        {
-          source_url: src,
-          prompt: state.activeItem.prompt || '',
-          steps: Number($('#steps-3d').value),
-          octree_resolution: Number($('#octree-res').value),
-          target_faces: Number($('#target-faces').value),
-          engine_3d: $('#engine-3d').value,
-          seed: $('#seed-3d').value.trim(),
-          remove_bg: $('#remove-bg').checked,
-        },
-        'Converting 2D image to 3D with selected engine'
-      );
+      const payload = {
+        source_url: src,
+        prompt: state.activeItem.prompt || '',
+        material_regions: getMaterialRegions(),
+        steps: Number($('#steps-3d').value),
+        octree_resolution: Number($('#octree-res').value),
+        target_faces: Number($('#target-faces').value),
+        engine_3d: $('#engine-3d').value,
+        seed: $('#seed-3d').value.trim(),
+        remove_bg: $('#remove-bg').checked,
+              skeleton_guide: $('#skeleton-guide').checked,
+              refit: $('#refit').checked,
+              build_hull: $('#build-hull').checked,
+        rear_view: multiView(),
+      };
+      if (state.matidHasContent) {
+        payload.matid_base64 = matidCanvas.toDataURL('image/png');
+      }
+      runGeneration('/api/image-to-3d', payload, 'Converting 2D image to 3D with selected engine');
     });
 
     $('#btn-rerender').addEventListener('click', () => {
