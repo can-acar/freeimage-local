@@ -1078,6 +1078,10 @@ def centreline(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
     return turn
 
 
+# shortcut: share of the ship's length, set between the bow guns (up to 0.013) and engines (from 0.023) of eleven generated ships; measure again if thin engines are missed
+GUN = 0.018
+
+
 def straightened(mesh: trimesh.Trimesh) -> np.ndarray:
     width, height, length = np.ptp(mesh.vertices, axis=0)
     if length < 1.2 * max(width, height):
@@ -1088,7 +1092,7 @@ def straightened(mesh: trimesh.Trimesh) -> np.ndarray:
     ahead, behind = (find_engines(trimesh.transform_points(vertices, way @ turn), faces) for way in (np.eye(4), back))
     # shortcut: without a round engine at the stern any square pair at the bow turns the ship, tell bow pods from engines if such a ship shows up
     rounded = any(not e[5] for e in ahead)
-    return back @ turn if sum(e[2] ** 2 for e in behind if e[0] and not (rounded and e[5])) > 2 * sum(e[2] ** 2 for e in ahead if e[0] or not e[5]) else turn
+    return back @ turn if sum(e[2] ** 2 for e in behind if e[0] and e[2] > GUN * length and not (rounded and e[5])) > 2 * sum(e[2] ** 2 for e in ahead if e[0] or not e[5]) else turn
 
 
 class Reading(NamedTuple):
@@ -1124,7 +1128,7 @@ def read_ship(scene: trimesh.Scene) -> Reading:
             r = min(r, math.hypot(x - ex, y - ey) / 1.14 - er) if (x, y) != (ex, ey) else r
         if r > 0.024 * length / 3.6:
             engines.append((x, y, r, back, front, square))
-    if len(engines) < 2:
+    if len(engines) < 2 or max(e[2] for e in engines) < GUN * length:
         raise ValueError("no engine pair recognised, so this is probably not a large ship")
     return Reading(hull_name, raw, vertices, faces, engines, length)
 

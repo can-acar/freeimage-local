@@ -31,7 +31,7 @@ from trimesh.exchange.obj import export_obj
 import xatlas
 from PIL import Image, ImageOps
 from scipy.ndimage import binary_closing, binary_dilation, binary_erosion, binary_opening, binary_fill_holes, binary_propagation, distance_transform_edt, find_objects, gaussian_filter, label, map_coordinates, maximum_filter, sobel
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, cKDTree
 
 from building_builder import KINDS as BUILDINGS, RECIPE as BUILDING_RECIPE, build_building
 from building_reader import building_named, read_building
@@ -2268,7 +2268,7 @@ SPACECRAFT_RE = re.compile(
 # shortcut: a word list, so a ship with an unusual name gets the neutral object sheet; pick a ship skeleton or add the word when one shows up
 SHIP_WORD_RE = re.compile(
     r"(?<!anti-)\b((?!craftsmanship)\w*ships?|(?:star)?fighters|(?:battle)?cruisers|interceptors|freighters|destroyers|bombers|corvettes|frigates|"
-    r"shuttles?|dreadnoughts?|carriers?|haulers?|yachts?|recyclers?|reapers?|pathfinders?|(?:light|small|large|heavy)\s+cargo(?!\s+(?:container|crate|box|bay|pod|pad|lift))|[xy]-wings?|gemi(?!ni)\w*|uzay\s*(?:mekiği|aracı))\b",
+    r"space\s+vessels?|shuttles?|dreadnoughts?|carriers?|haulers?|yachts?|recyclers?|reapers?|pathfinders?|(?:light|small|large|heavy)\s+cargo(?!\s+(?:container|crate|box|bay|pod|pad|lift))|[xy]-wings?|gemi(?!ni)\w*|uzay\s*(?:mekiği|aracı))\b",
     re.IGNORECASE,
 )
 TEXTURE_RE = re.compile(
@@ -2369,6 +2369,35 @@ def tinted_glass_blobs(tinted: np.ndarray, fg: np.ndarray, sat: np.ndarray, rgb:
     shaded_teal = fg & (val > 0.1) & (val < 0.55) & (rgb[:, :, 2] > rgb[:, :, 0] + 0.12) & (rgb[:, :, 1] > 0.75 * rgb[:, :, 2]) & (sat > 0.5)
     grown = binary_fill_holes(binary_propagation(glass, mask=glass | shaded_teal)) & fg
     return grown if grown.sum() <= 0.15 * area else glass
+
+
+# shortcut: limits set on 35 drawings (11 of 14 grey canopies found, none of 21 others taken for one); measure again when a ship with a canopy is plated over or a hatch stops the rebuild
+CANOPY_DARKNESS = (0.42, 0.46, 0.5, 0.54)
+CANOPY_SIZE = (0.018, 0.12)
+
+
+def shows_a_grey_canopy(rgba_image: Image.Image) -> bool:
+    arr = np.asarray(rgba_image.convert("RGBA"), dtype=np.float32) / 255.0
+    fg, val = arr[:, :, 3] > 30.0 / 255.0, arr[:, :, :3].max(axis=2)
+    sat = (val - arr[:, :, :3].min(axis=2)) / np.maximum(val, 1e-4)
+    if fg.all():
+        return False
+    area = float(fg.sum())
+    radius = max(1, round(0.012 * np.sqrt(area)))
+    for darkness in CANOPY_DARKNESS:
+        dark = binary_closing(fg & (val < darkness) & (sat < 0.45), iterations=max(1, radius // 3))
+        labels, count = label(binary_opening(dark, iterations=radius) & fg)
+        sizes = np.bincount(labels.ravel(), minlength=count + 1)[1:]
+        for i in np.flatnonzero((sizes > CANOPY_SIZE[0] * area) & (sizes < CANOPY_SIZE[1] * area)) + 1:
+            blob = labels == i
+            spots = np.argwhere(blob)
+            thin, wide = np.sqrt(np.maximum(np.linalg.eigvalsh(np.cov(spots.T)), 0.0))
+            rim = binary_dilation(blob, iterations=2 * radius) & ~blob
+            if thin < 1.0 or wide > 3 * thin or (rim & ~fg).any() or len(spots) < 0.75 * ConvexHull(spots).volume:
+                continue
+            if np.median(val[rim]) >= 0.6 and (val[rim] > 1.5 * np.median(val[blob])).mean() >= 0.65:
+                return True
+    return False
 
 
 def generate_material_id_map(pil_image: Image.Image) -> Image.Image:
@@ -3130,7 +3159,8 @@ def generate_3d_mesh(body: dict) -> dict:
     source_name = Path(source_image_url).stem
     if prompt == source_name:
         prompt = ""
-    if prompt and not shows_a_ship(prompt, source_ship_skeleton(source_image_url) or ""):
+    may_be_a_ship = not prompt or shows_a_ship(prompt, source_ship_skeleton(source_image_url) or "")
+    if not may_be_a_ship:
         print("Hull plating left off: the prompt does not name a ship")
         material_regions = material_regions | {"plating": False}
     if engine_3d == "blueprint_mv":
@@ -3322,9 +3352,21 @@ def generate_3d_mesh(body: dict) -> dict:
             spin_status = out_mesh.metadata.pop("spin_status", None)
             texture_stats = out_mesh.metadata.pop("texture_stats", None)
             out_mesh.metadata["cockpit_wall"] = cockpit_wall_for(source_image_url)
-            rebuilds = engine_3d == "trellis2" and body.get("refit", True) and target_faces >= DETAILED_FACES
-            shaded, as_generated = rebuilds and glass_is_a_shadow(out_mesh), dict(out_mesh.metadata)
-            if shaded:
+            rebuilds, as_generated = body.get("refit", True) and target_faces >= DETAILED_FACES, out_mesh
+            if rebuilds and not may_be_a_ship:
+                engine_label += " (surface rebuild skipped: the prompt does not name a ship)"
+                rebuilds = False
+            keeps_cockpit = rebuilds and engine_3d == "trellis2" and shows_a_grey_canopy(rgba_image)
+            if keeps_cockpit:
+                engine_label += " (surface rebuild skipped: ships with a cockpit canopy keep their generated surface)"
+                rebuilds = False
+            if rebuilds:
+                try:
+                    out_mesh = out_mesh.copy(include_cache=True) if engine_3d == "trellis2" else line_up(out_mesh, engine_3d == "blueprint_mv")
+                except Exception as exc:
+                    print(f"Surface rebuild skipped, the ship could not be lined up: {exc}")
+                    rebuilds = False
+            if (rebuilds or keeps_cockpit) and glass_is_a_shadow(out_mesh):
                 del out_mesh.metadata["glass_part"]
                 print("Glass off the centreline taken as a shaded hull side")
             parts = studio_parts(out_mesh)
@@ -3332,8 +3374,8 @@ def generate_3d_mesh(body: dict) -> dict:
                 parts, refit_note = refit_large_ship(parts, seed, OUT / f"{item_id}.raw.glb", bool(body.get("build_hull", False)))
                 engine_label += refit_note
             refitted = "fittings_0" in parts.geometry
-            if shaded and not refitted:
-                out_mesh.metadata.update(as_generated)
+            if rebuilds and not refitted:
+                out_mesh = as_generated
                 parts = studio_parts(out_mesh)
             parts.export(str(OUT / glb_name), file_type="glb", extension_webp=refitted)
             shown = list(parts.geometry.values()) if refitted else [out_mesh]
@@ -3617,7 +3659,21 @@ def face_forward(mesh: trimesh.Trimesh) -> np.ndarray:
 def stand_level(mesh: trimesh.Trimesh) -> None:
     lean = trimesh.transformations.rotation_matrix(camera_tilt(mesh), [1, 0, 0])
     mesh.apply_transform(lean)
-    moved = face_forward(mesh) @ lean
+    move_spin(mesh, face_forward(mesh) @ lean)
+
+
+def line_up(mesh: trimesh.Trimesh, nose_known: bool) -> trimesh.Trimesh:
+    turned = mesh.copy(include_cache=True)
+    moved = np.eye(4) if nose_known else face_forward(turned)
+    level = straightened(turned)
+    if nose_known and level[2, 2] < 0:
+        level = np.diag([-1.0, 1.0, -1.0, 1.0]) @ level
+    turned.apply_transform(level)
+    move_spin(turned, level @ moved)
+    return turned
+
+
+def move_spin(mesh: trimesh.Trimesh, moved: np.ndarray) -> None:
     if mesh.metadata.get("spin_part") is not None:
         faces, frame = mesh.metadata["spin_part"]
         placed = moved @ frame

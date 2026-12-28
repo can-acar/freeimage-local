@@ -1798,7 +1798,7 @@ def inside_showing(scene, hull_faces):
 
 
 class ShipRefitTest(unittest.TestCase):
-    def ship(self, nozzles=(-0.3, 0.3), height=0.5, detail=0.12, width=1.1, wing=0.0, bridge=False, fin=0.0, square=False):
+    def ship(self, nozzles=(-0.3, 0.3), height=0.5, detail=0.12, width=1.1, wing=0.0, bridge=False, fin=0.0, square=False, low=False, bore=0.17):
         import numpy as np
         import trimesh
 
@@ -1810,8 +1810,8 @@ class ShipRefitTest(unittest.TestCase):
         if bridge:
             parts.append(trimesh.creation.box(extents=[0.3, 0.3, 1.2]).subdivide_to_size(detail).apply_translation([0, height / 2 + 0.1, -0.6]))
         for x in nozzles:
-            barrel = (trimesh.creation.box(extents=[0.34, 0.34, 0.6]) if square else trimesh.creation.cylinder(radius=0.17, height=0.6, sections=48)).subdivide_to_size(0.12)
-            barrel.apply_translation([x, 0.0, -1.5])
+            barrel = (trimesh.creation.box(extents=[0.34, 0.34, 0.6]) if square else trimesh.creation.cylinder(radius=bore, height=0.6, sections=48)).subdivide_to_size(0.12)
+            barrel.apply_translation([x, 0.4 if bridge and not low else 0.0, -1.5])
             parts.append(barrel)
         hull = trimesh.util.concatenate(parts)
         corners = hull.vertices[hull.faces].reshape(-1, 3)
@@ -1960,19 +1960,64 @@ class ShipRefitTest(unittest.TestCase):
         for spot in spots:
             self.assertGreater(np.linalg.norm(over - spot, axis=1).min(), 0.02, spot)
 
-    def test_only_detailed_trellis_runs_are_refitted_and_the_record_counts_the_fittings(self):
+    def test_only_detailed_ships_are_refitted_whatever_the_engine_and_the_record_counts_the_fittings(self):
         mesh = self.ship().geometry["hull"]
         Image.open(blank_rgba()).save(OUT_DIR / "refit-source.png")
         body = {"source_url": "/outputs/refit-source.png", "engine_3d": "trellis2", "remove_bg": False, "seed": 5}
         import ship_refit
 
-        for case, extra, want in (("detail", {"target_faces": 60000}, True), ("low poly", {"target_faces": 6000}, False), ("off", {"target_faces": 60000, "refit": False}, False)):
-            with self.subTest(case), mock.patch.object(ship_refit, "TEXTURE_SIZE", 256), mock.patch.object(serve, "unload_models"), mock.patch.object(serve, "generate_trellis2_mesh", lambda *a: (mesh.copy(), Image.new("RGB", (8, 8)))):
+        turret = {"target_faces": 60000, "prompt": "twin plasma cannon turret"}
+        for case, extra, want in (
+            ("detail", {"target_faces": 60000}, True), ("low poly", {"target_faces": 6000}, False), ("off", {"target_faces": 60000, "refit": False}, False), ("turret", turret, False),
+            ("SF3D", {"target_faces": 60000, "engine_3d": "sf3d"}, True), ("SF3D turret", turret | {"engine_3d": "sf3d"}, False),
+        ):
+            made = lambda *a, **k: (mesh.copy(), Image.new("RGB", (8, 8)))
+            with self.subTest(case), mock.patch.object(ship_refit, "TEXTURE_SIZE", 256), mock.patch.multiple(serve, unload_models=mock.DEFAULT, stand_level=mock.DEFAULT, generate_trellis2_mesh=made, generate_sf3d_mesh_and_texture=made):
                 meta = serve.generate_3d_mesh(body | extra)
                 self.assertEqual(meta["engine"].endswith("+ refit"), want)
                 self.assertEqual(meta["faces"] > len(mesh.faces), want)
                 self.assertEqual((OUT_DIR / f"{meta['id']}.raw.glb").is_file(), want)
+                self.assertEqual("does not name a ship" in meta["engine"], "turret" in case)
                 serve.delete_output_item({"id": meta["id"]})
+
+    def test_a_ship_that_is_not_rebuilt_keeps_the_pose_the_engine_gave_it(self):
+        import numpy as np
+        import trimesh
+
+        mesh = self.ship(nozzles=()).geometry["hull"]
+        mesh.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [0, 1, 0]))
+        Image.open(blank_rgba()).save(OUT_DIR / "pose-source.png")
+        with mock.patch.multiple(serve, unload_models=mock.DEFAULT, stand_level=mock.DEFAULT, generate_sf3d_mesh_and_texture=lambda *a, **k: (mesh.copy(), Image.new("RGB", (8, 8)))):
+            meta = serve.generate_3d_mesh({"source_url": "/outputs/pose-source.png", "engine_3d": "sf3d", "remove_bg": False, "seed": 5, "target_faces": 60000})
+        self.assertIn("surface rebuild skipped: no engine pair", meta["engine"])
+        np.testing.assert_allclose(trimesh.load(OUT_DIR / f"{meta['id']}.glb").bounds, mesh.bounds, atol=1e-5)
+        serve.delete_output_item({"id": meta["id"]})
+
+    def test_guns_at_the_bow_do_not_turn_the_ship_but_engines_do_and_lining_up_leaves_the_original_alone(self):
+        import numpy as np
+        import ship_refit
+        import trimesh
+
+        guns = self.ship(bore=0.045).geometry["hull"]
+        self.assertEqual(len(ship_refit.find_engines(guns.vertices, guns.faces)), 2)
+        with self.assertRaisesRegex(ValueError, "no engine pair"):
+            ship_refit.read_ship(trimesh.Scene(guns))
+        guns.apply_transform(trimesh.transformations.rotation_matrix(np.pi, [0, 1, 0]))
+        self.assertGreater(serve.straightened(guns)[2, 2], 0)
+        mesh = self.ship().geometry["hull"]
+        mesh.apply_transform(trimesh.transformations.rotation_matrix(np.pi + 0.06, [0, 1, 0]))
+        frame = np.eye(4)
+        frame[:3, 3] = mesh.vertices[0]
+        mesh.metadata["spin_part"] = np.zeros(len(mesh.faces), bool), frame
+        before = mesh.vertices.copy()
+        self.assertGreater(serve.line_up(mesh, nose_known=True).bounds[1, 2], 1.7)
+        with mock.patch.object(serve, "face_forward", return_value=np.eye(4)):
+            turned = serve.line_up(mesh, nose_known=False)
+        self.assertLess(turned.bounds[0, 2], -1.7)
+        self.assertLess(np.ptp(turned.vertices[:, 0]), np.ptp(before[:, 0]) - 0.05)
+        np.testing.assert_allclose(turned.metadata["spin_part"][1][:3, 3], turned.vertices[0], atol=1e-6)
+        np.testing.assert_array_equal(mesh.vertices, before)
+        np.testing.assert_array_equal(mesh.metadata["spin_part"][1], frame)
 
     def test_a_shaded_hull_side_read_as_glass_does_not_stop_the_rebuild_but_a_canopy_does(self):
         import numpy as np
@@ -2002,6 +2047,41 @@ class ShipRefitTest(unittest.TestCase):
         with self.subTest("refused"), mock.patch.object(serve, "refit_ship", side_effect=ValueError("no")), mock.patch.object(serve, "unload_models"), mock.patch.object(serve, "generate_trellis2_mesh", lambda *a: (glazed, Image.new("RGB", (8, 8)))):
             meta = serve.generate_3d_mesh(body)
             self.assertIn("glass", trimesh.load(OUT_DIR / f"{meta['id']}.glb").geometry)
+            serve.delete_output_item({"id": meta["id"]})
+
+    def test_a_grey_canopy_in_the_drawing_keeps_a_trellis_ship_as_generated(self):
+        import numpy as np
+        import ship_refit
+        import trimesh
+        from PIL import ImageDraw
+
+        def drawing(canopy=(60, 62, 66), hull=(225, 226, 228), spot=(130, 187), size=(40, 27)):
+            img = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(img)
+            draw.rectangle([40, 120, 360, 280], fill=hull)
+            draw.ellipse([spot[0] - size[0], spot[1] - size[1], spot[0] + size[0], spot[1] + size[1]], fill=canopy)
+            return img
+
+        self.assertTrue(serve.shows_a_grey_canopy(drawing()))
+        for case, img in {
+            "no patch": drawing(canopy=(225, 226, 228)), "light patch": drawing(canopy=(170, 172, 176)), "dark hull": drawing(hull=(110, 112, 116)),
+            "nozzle at the edge": drawing(spot=(350, 187)), "small hatch": drawing(size=(12, 9)), "long slot": drawing(size=(90, 9)),
+            "nothing drawn": Image.new("RGBA", (400, 400), (0, 0, 0, 0)), "no background removed": drawing().convert("RGB"),
+        }.items():
+            self.assertFalse(serve.shows_a_grey_canopy(img), case)
+
+        drawing().save(OUT_DIR / "canopy-source.png")
+        mesh = self.ship().geometry["hull"]
+        shade = (mesh.face_normals[:, 1] > 0.5) & (np.abs(mesh.triangles_center[:, 0]) > 0.15)
+        mesh.metadata["glass_part"] = shade
+        made = lambda *a, **k: (mesh.copy(), Image.new("RGB", (8, 8)))
+        for engine, kept in (("trellis2", True), ("sf3d", False)):
+            body = {"source_url": "/outputs/canopy-source.png", "engine_3d": engine, "remove_bg": False, "seed": 5, "target_faces": 60000, "build_hull": True}
+            with self.subTest(engine), mock.patch.object(ship_refit, "TEXTURE_SIZE", 256), mock.patch.multiple(serve, unload_models=mock.DEFAULT, stand_level=mock.DEFAULT, generate_trellis2_mesh=made, generate_sf3d_mesh_and_texture=made):
+                meta = serve.generate_3d_mesh(body)
+            self.assertEqual("ships with a cockpit canopy keep their generated surface" in meta["engine"], kept, meta["engine"])
+            self.assertEqual(meta["faces"] > len(mesh.faces), not kept)
+            self.assertNotIn("glass", trimesh.load(OUT_DIR / f"{meta['id']}.glb").geometry)
             serve.delete_output_item({"id": meta["id"]})
 
     def test_square_engines_are_recognised_and_get_square_nozzles_while_round_ones_stay_round(self):
@@ -2322,6 +2402,7 @@ class ShipRefitTest(unittest.TestCase):
         with mock.patch.object(serve, "refit_ship", side_effect=lambda parts, seed: parts):
             for case, ship, why in (
                 ("no bridge", self.ship(detail=0.05), "bridge"),
+                ("low engines", self.ship(bridge=True, detail=0.05, low=True), "too low"),
                 ("tall fin", self.ship(bridge=True, detail=0.05, fin=0.9), "would be lost"),
                 ("wide wings", self.ship(nozzles=(-0.2, 0.2), height=0.4, detail=0.05, width=0.5, wing=0.2, bridge=True), "would be lost"),
             ):

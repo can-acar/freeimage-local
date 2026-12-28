@@ -626,11 +626,13 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
       gap: 10px;
       flex-shrink: 0;
     }
 
     .telemetry-stats {
+      flex: 1 1 360px;
       display: flex;
       gap: 10px;
       font-family: var(--mono);
@@ -647,8 +649,8 @@
     .export-actions {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 6px;
-      flex-shrink: 0;
     }
 
     .btn-sm {
@@ -1055,7 +1057,7 @@
           <span>Follow ship skeleton in 3D (TRELLIS)</span>
           <input type="checkbox" id="skeleton-guide">
         </label>
-        <label class="toggle-row" title="TRELLIS.2 only, from 30,000 faces up: large ships get clean hull panels, real engines, turrets, hatches and lit windows built in code. Adds about 140,000 faces to the GLB; the OBJ keeps the generated mesh. Ships with a canopy and other objects are left alone">
+        <label class="toggle-row" title="From 30,000 faces up: large ships get clean hull panels, real engines, turrets, hatches and lit windows built in code. Adds about 45 seconds and 140,000 faces to the GLB; the OBJ keeps the generated mesh. Ships with a canopy and other objects are left alone">
           <span>Rebuild hull surface (large ships)</span>
           <input type="checkbox" id="refit" checked>
         </label>
