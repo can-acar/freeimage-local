@@ -637,6 +637,21 @@ def joined(bodies: list[Body]) -> Body:
     return Body(np.concatenate([b.points for b in bodies]), np.concatenate([b.faces + s for b, s in zip(bodies, starts)]), np.concatenate([b.inside for b in bodies]))
 
 
+def hues_of(albedo: np.ndarray) -> np.ndarray:
+    red, green, blue = albedo.T
+    chroma = np.stack([red - (green + blue) / 2, (green - blue) * math.sqrt(3) / 2])
+    turns = np.arange(12) * math.pi / 6
+    return np.stack([np.cos(turns), np.sin(turns)], axis=1) @ chroma > math.cos(math.pi / 6) * np.linalg.norm(chroma, axis=0)
+
+
+def purity(albedo: np.ndarray) -> float:
+    return float(np.median(1 - albedo.min(axis=1) / np.maximum(albedo.max(axis=1), 0.05))) if len(albedo) else 0.0
+
+
+def length_of(stripes: list[tuple[float, float]]) -> float:
+    return sum(end - start for start, end in stripes)
+
+
 class Livery:
     emissive = [0.0, 0.0, 0.0]
     fittings_shade = 0.82
@@ -644,24 +659,45 @@ class Livery:
 
     def __init__(self, raw, lines: Lines, tone: float):
         self.tone, self.lines = tone, lines
-        vivid = (vividness(raw.albedo) > 0.5) & (luma(raw.albedo) > 0.24)
+        strong = vividness(raw.albedo) > 0.5
+        vivid = strong & (luma(raw.albedo) > 0.24)
         x, z = np.abs(raw.points[:, 0]), raw.points[:, 2]
         up = raw.normals[:, 1] > 0.3
+        shown = vivid & up
         edges = np.arange(lines.stern, lines.bow, 0.04)
-        self.paint = np.median(raw.albedo[vivid & up], axis=0) if (vivid & up).sum() > 200 else np.array([0.8, 0.4, 0.1])
         port = raw.points[:, 0] > 0
 
-        def share_of(region: np.ndarray) -> np.ndarray:
-            total, painted = (np.array([np.histogram(z[region & side & kind], edges)[0] for side in (port, ~port)]) for kind in (up, up & vivid))
+        def share_of(region: np.ndarray, coloured: np.ndarray) -> np.ndarray:
+            total, painted = (np.array([np.histogram(z[region & side & kind], edges)[0] for side in (port, ~port)]) for kind in (up, coloured))
             return np.where(total > 0.2 * np.median(total), painted / np.maximum(total, 1), 0.0)
 
         inset = lines.lip(z) - x
-        lane = (inset > -0.08) & (inset < EDGE_LANE)
-        self.edges, self.edge_width = self.long_stripes(edges, EDGE_LANE * (share_of(lane) - share_of((inset > EDGE_LANE + 0.02) & (inset < 0.24))).max(axis=0))
+        lane, inboard = (inset > -0.08) & (inset < EDGE_LANE), (inset > EDGE_LANE + 0.02) & (inset < 0.24)
+
+        def on_deck(coloured: np.ndarray) -> tuple[list[tuple[float, float]], float]:
+            return self.long_stripes(edges, EDGE_LANE * (share_of(lane, up & coloured) - share_of(inboard, up & coloured)).max(axis=0))
+
+        def around_rim(coloured: np.ndarray) -> tuple[list[tuple[float, float]], float]:
+            return self.long_stripes(edges, EDGE_LANE * (share_of(lane, coloured) - share_of(inboard, up & coloured)).min(axis=0))
+
+        def outruns(hue: np.ndarray) -> bool:
+            rest = vivid & ~hue
+            if (hue & shown).sum() >= (rest & up).sum() or purity(raw.albedo[hue & vivid]) <= purity(raw.albedo[rest & up]):
+                return False
+            return length_of(around_rim(hue & vivid)[0]) > length_of(on_deck(rest)[0]) + 2 * SHORTEST_EDGE
+
+        self.edges, self.edge_width = on_deck(vivid)
+        # shortcut: a ship has one paint colour, so a purer rim stripe takes over the bands and shading purer than the paint would too, keep a paint per stripe if such a ship shows up
+        hue = max(filter(outruns, hues_of(raw.albedo)), key=lambda hue: length_of(around_rim(hue & vivid)[0]), default=None)
+        if hue is not None:
+            self.edges, self.edge_width = max((around_rim(kind & hue) for kind in (vivid, strong)), key=lambda found: length_of(found[0]))
+            vivid &= hue
+            shown = vivid
+        self.paint = np.median(raw.albedo[shown], axis=0) if shown.sum() > 200 else np.array([0.8, 0.4, 0.1])
         lane &= self.along_edge(z)
         self.bands = []
         for region in (x < lines.ridge(z), (x > lines.shoulder(z)) & ~lane):
-            sides = ndimage.gaussian_filter1d(share_of(region), 1.0, axis=1)
+            sides = ndimage.gaussian_filter1d(share_of(region, up & vivid), 1.0, axis=1)
             share = sides.mean(axis=0)
             peaks = np.flatnonzero((share == ndimage.maximum_filter1d(share, 9)) & (sides.max(axis=0) > 0.13))
             self.bands.append([float(edges[i] + 0.02) for i in peaks])
@@ -723,6 +759,37 @@ def unlikeness(built: np.ndarray, generated: np.ndarray, cell: float = 0.01) -> 
     return float(np.mean(shares))
 
 
+class Frame(NamedTuple):
+    lines: Lines
+    engines: list
+    intake: float
+    main: Body
+    quarters: list[Body]
+    hull: Body
+
+
+def framed(lines: Lines, engines: list) -> Frame:
+    engines = seated_engines(lines, engines)
+    intake = max((front for x, _, _, _, front, _ in engines if x), default=lines.stern + 0.4)
+    tail = min(back for _, _, _, back, *_ in engines)
+    lines = shaped_ends(lines, intake)
+    quarters, main = stern_quarters(lines, engines), main_hull(lines, intake)
+    return Frame(lines, engines, intake, main[0], quarters, joined(main + quarters + superstructure(lines, (lines.stern + tail) / 2) + belly_pod(lines) + fins(lines, engines)))
+
+
+def dressed(frame: Frame, livery, length: float, hull_name: str, seed: int, report) -> trimesh.Scene:
+    lines, engines, intake, main, quarters, hull = frame
+    kit, lamps, taken = Kit(), Kit(), Taken()
+    fit_trench(kit, lines, main, intake - 0.05, lines.bow - 0.13)
+    fit_mouth(kit, lamps, lines, taken)
+    fit_forecastle(kit, lamps, lines, taken)
+    fit_stern(kit, lamps, quarters)
+    fit_bridge(kit, lamps, lines, taken, livery.bands[0])
+    fit_crew_ways(kit, lamps, lines, engines, taken, intake)
+    fit_engines(kit, lines, engines, livery.paint, livery.tone * livery.fittings_shade)
+    return fit_out(hull.points, hull.faces, hull.inside, engines, livery, length, hull_name, seed, report, kit, lamps, taken, MID)
+
+
 def build_ship(scene: trimesh.Scene, seed: int = 0) -> trimesh.Scene:
     report = reporter()
     ship = read_ship(scene)
@@ -730,16 +797,10 @@ def build_ship(scene: trimesh.Scene, seed: int = 0) -> trimesh.Scene:
     if extra:
         raise ValueError(f"the ship has separate parts ({', '.join(extra)})")
     report(f"{len(ship.engines)} engines recognised")
-    lines = measured_lines(ship.vertices, ship.faces, ship.engines)
-    engines = seated_engines(lines, ship.engines)
-    intake = max((front for x, _, _, _, front, _ in engines if x), default=lines.stern + 0.4)
-    tail = min(back for _, _, _, back, *_ in engines)
-    lines = shaped_ends(lines, intake)
-    quarters = stern_quarters(lines, engines)
-    bodies = main_hull(lines, intake) + quarters + superstructure(lines, (lines.stern + tail) / 2) + belly_pod(lines) + fins(lines, engines)
-    hull = joined(bodies)
+    frame = framed(measured_lines(ship.vertices, ship.faces, ship.engines), ship.engines)
+    lines, hull = frame.lines, frame.hull
     barrels = Kit()
-    for x, y, r, back, front, square in engines:
+    for x, y, r, back, front, square in frame.engines:
         with barrels.at(frame_at(x, y, back)):
             build_nozzle(barrels, r, front - back, Kit(), square=square)
     barrel_points, barrel_faces, _, _ = barrels.mesh()
@@ -752,15 +813,7 @@ def build_ship(scene: trimesh.Scene, seed: int = 0) -> trimesh.Scene:
         raise ValueError(f"{unlike:.0%} of the hull is far from the generated ship")
     livery = Livery(ship.raw, lines, 0.22 + 0.75 * float(np.clip(np.median(luma(ship.raw.albedo)), 0.16, 0.6)))
     report(f"tone {livery.tone:.2f}, bridge at {lines.bridge:.2f}, {len(hull.faces)} faces built, stripes at {livery.bands}, along the edge at {livery.edges}, {livery.edge_width:.3f} wide")
-    kit, lamps, taken = Kit(), Kit(), Taken()
-    fit_trench(kit, lines, bodies[0], intake - 0.05, lines.bow - 0.13)
-    fit_mouth(kit, lamps, lines, taken)
-    fit_forecastle(kit, lamps, lines, taken)
-    fit_stern(kit, lamps, quarters)
-    fit_bridge(kit, lamps, lines, taken, livery.bands[0])
-    fit_crew_ways(kit, lamps, lines, engines, taken, intake)
-    fit_engines(kit, lines, engines, livery.paint, livery.tone * livery.fittings_shade)
-    return fit_out(hull.points, hull.faces, hull.inside, engines, livery, ship.length, ship.hull_name, seed, report, kit, lamps, taken, MID)
+    return dressed(frame, livery, ship.length, ship.hull_name, seed, report)
 
 
 if __name__ == "__main__":

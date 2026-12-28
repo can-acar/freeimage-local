@@ -8,6 +8,7 @@ import json
 import os
 import random
 import re
+import shutil
 import signal
 import traceback
 import subprocess
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -25,14 +27,23 @@ import pyfqmr
 import torch
 import torch.nn.functional as F
 import trimesh
+from trimesh.exchange.obj import export_obj
 import xatlas
 from PIL import Image, ImageOps
 from scipy.ndimage import binary_closing, binary_dilation, binary_erosion, binary_opening, binary_fill_holes, binary_propagation, distance_transform_edt, find_objects, gaussian_filter, label, map_coordinates, maximum_filter, sobel
 from scipy.spatial import cKDTree
 
+from building_builder import KINDS as BUILDINGS, RECIPE as BUILDING_RECIPE, build_building
+from building_reader import building_named, read_building
+from probe_builder import build_probe
+from satellite_builder import build_satellite
 from ship_builder import build_ship
 from ship_refit import refit_ship, straightened
 from ship_skeletons import SKELETONS, hull_tone_for, render_skeleton, render_skeleton_sheet, skeleton_edges, skeleton_mesh, skeleton_spin_mask
+from turret_builder import RECIPE, build_defence_turret
+from turret_reader import read_turret, turret_at
+from warship_builder import RECIPE as WARSHIP_RECIPE, build_warship
+from warship_reader import read_warship
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -47,6 +58,7 @@ OUT = Path(os.environ.get("FI_OUT", ROOT / "outputs"))
 SAMPLES = ROOT / "samples"
 OGAME_MODELS_DIR = os.environ.get("OGAME_MODELS_DIR")
 TRELLIS_BIN = Path(os.environ.get("FI_TRELLIS_BIN", Path.home() / "trellis-spike" / "trellis-silicon" / ".venv" / "bin" / "trellis-silicon"))
+TRELLIS_TIMEOUT = 600
 DEFAULT_ENGINE_3D = "trellis2" if TRELLIS_BIN.exists() else "hunyuan_sf3d"
 
 OUT.mkdir(parents=True, exist_ok=True)
@@ -2253,6 +2265,12 @@ SPACECRAFT_RE = re.compile(
     r"\b(spaceship|starship|spacecraft|cruiser|battlecruiser|starfighter|fighter|interceptor|freighter|battleship|destroyer|bomber|warship|corvette|frigate|uzay\s*gemi\w*|savaş\s*gemi\w*|kruvazör\w*)\b",
     re.IGNORECASE,
 )
+# shortcut: a word list, so a ship with an unusual name gets the neutral object sheet; pick a ship skeleton or add the word when one shows up
+SHIP_WORD_RE = re.compile(
+    r"(?<!anti-)\b((?!craftsmanship)\w*ships?|(?:star)?fighters|(?:battle)?cruisers|interceptors|freighters|destroyers|bombers|corvettes|frigates|"
+    r"shuttles?|dreadnoughts?|carriers?|haulers?|yachts?|recyclers?|reapers?|pathfinders?|(?:light|small|large|heavy)\s+cargo(?!\s+(?:container|crate|box|bay|pod|pad|lift))|[xy]-wings?|gemi(?!ni)\w*|uzay\s*(?:mekiği|aracı))\b",
+    re.IGNORECASE,
+)
 TEXTURE_RE = re.compile(
     r"\b(seamless|tileable|equirectangular|albedo\s*map|surface\s*texture\s*map|planet\s*map)\b",
     re.IGNORECASE,
@@ -2481,9 +2499,24 @@ SEEN_FROM_RE = re.compile(r"\s*\b(?:seen|viewed|shown) from [^,]*", re.I)
 VIEW_CLAUSE_RE = re.compile(r"3/4|isometric|\bisolated\b|\b(?:front|rear|back|side|top|bottom)(?:-(?:left|right))?\s+(?:view|angle|perspective)\b", re.I)
 
 
-def rear_view_sheet_prompt(prompt: str) -> str:
+def shows_a_ship(prompt: str, ship_skeleton: str = "") -> bool:
+    return bool(ship_skeleton or SPACECRAFT_RE.search(prompt) or SHIP_WORD_RE.search(prompt))
+
+
+def rear_view_sheet_prompt(prompt: str, is_ship: bool) -> str:
     clauses = SEEN_FROM_RE.sub("", prompt).split(",")
-    subject = ", ".join(c.strip() for c in clauses if c.strip() and not VIEW_CLAUSE_RE.search(c))
+    subject = ", ".join(c.strip() for c in clauses if c.strip() and not VIEW_CLAUSE_RE.search(c))[:1300]
+    if not is_ship:
+        return (
+            "Three-panel reference sheet showing the exact same object three times side by side on a pure white background, "
+            "each copy fully inside its own panel with white space between the panels. "
+            "Left panel: front-left 3/4 isometric view from slightly above. "
+            "Middle panel: rear view of the object from directly behind and slightly above, symmetric, showing its back. "
+            "Right panel: exact side profile view of the object at eye level, its front pointing left, flat orthographic. "
+            "Identical design, proportions, colors and details in all panels, no text, no labels. "
+            f"The object: {subject}. "
+            "Again: all three panels show this same object, the middle panel is seen from directly behind, the right panel is a pure side profile."
+        )[:2000]
     return (
         "Three-panel reference sheet showing the exact same spaceship three times side by side on a pure white background, "
         "each ship fully inside its own panel with white space between the panels. "
@@ -2491,7 +2524,7 @@ def rear_view_sheet_prompt(prompt: str) -> str:
         "Middle panel: rear view from directly behind and slightly above, showing the engine nozzles at the stern. "
         "Right panel: exact side profile view of the ship's left side at eye level, nose pointing left, flat orthographic. "
         "Identical design, proportions, colors and details in all panels, no text, no labels. "
-        f"The spaceship: {subject[:1300]}. "
+        f"The spaceship: {subject}. "
         "Again: the middle panel is seen from behind with the engine nozzles facing the viewer, "
         "the right panel is a pure side profile with the nose pointing left."
     )[:2000]
@@ -2551,7 +2584,7 @@ def mirror_fits_better(view: Image.Image, reference: Image.Image) -> bool:
     return iou(sil[:, ::-1]) > iou(sil) + 0.05
 
 
-def render_view_sheet(concept: Image.Image, prompt: str, panel: int, steps: int, seed: int, ship_skeleton: str, hull: tuple, use_control: bool) -> tuple[Image.Image, dict[str, Image.Image]]:
+def render_view_sheet(concept: Image.Image, prompt: str, panel: int, steps: int, seed: int, ship_skeleton: str, hull: tuple, use_control: bool, is_ship: bool) -> tuple[Image.Image, dict[str, Image.Image]]:
     skeleton_sheet = render_skeleton_sheet(ship_skeleton, panel, panel, hull) if ship_skeleton else None
     sheet, mask = locked_view_sheet(concept, panel, None if use_control else skeleton_sheet)
     control = None
@@ -2564,7 +2597,7 @@ def render_view_sheet(concept: Image.Image, prompt: str, panel: int, steps: int,
     if len(ships) != 3:
         print(f"View sheet rejected: expected 3 separate ships, found {len(ships)}")
         return sheet, {}
-    rear, side = order_rear_and_side(ships[1], ships[2])
+    rear, side = order_rear_and_side(ships[1], ships[2]) if is_ship else ships[1:]
     if side is not None and skeleton_sheet is not None and mirror_fits_better(side, skeleton_sheet.crop((2 * panel, 0, 3 * panel, panel))):
         print("Side view mirrored: it was drawn facing the wrong way")
         side = ImageOps.mirror(side)
@@ -2579,6 +2612,9 @@ def render_view_sheet(concept: Image.Image, prompt: str, panel: int, steps: int,
             print(f"{view.capitalize()} view rejected: it repeats the concept view")
         else:
             views[view] = ship
+    if not is_ship and len(views) == 2 and any(view_repeats_concept(rear, turned) for turned in (side, ImageOps.mirror(side))):
+        print("Rear view rejected: it repeats the side view")
+        del views["rear"]
     return sheet, views
 
 
@@ -2650,7 +2686,6 @@ def generate_2d_image(body: dict) -> dict:
     material_regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else {}
     rear_view = bool(body.get("rear_view", False))
     effective_prompt = apply_region_material_prompt(enforce_vehicle_anatomy_prompt(prompt, bool(body.get("anatomy_guard", True))), material_regions)
-    sheet_prompt = rear_view_sheet_prompt(apply_region_material_prompt(enforce_vehicle_anatomy_prompt(prompt, False), material_regions))
     w = int(body.get("width", 1024))
     h = int(body.get("height", 1024))
     if not (256 <= w <= 2048 and 256 <= h <= 2048 and w % 64 == 0 and h % 64 == 0):
@@ -2663,6 +2698,8 @@ def generate_2d_image(body: dict) -> dict:
     ship_skeleton = str(body.get("ship_skeleton") or "").strip()
     if ship_skeleton and ship_skeleton not in SKELETONS:
         raise ValueError(f"Unknown ship skeleton: {ship_skeleton}")
+    is_ship = shows_a_ship(prompt, ship_skeleton)
+    sheet_prompt = rear_view_sheet_prompt(apply_region_material_prompt(prompt, material_regions), is_ship)
     if ship_skeleton:
         # img2img only denoises strength x steps, so short turbo runs lose their detail pass
         steps = max(steps, 8)
@@ -2686,7 +2723,7 @@ def generate_2d_image(body: dict) -> dict:
             print("View sheet skipped: the locked sheet needs the sd.cpp engine")
         elif rear_view:
             try:
-                sheet, views = render_view_sheet(image, sheet_prompt, panel, steps, seed, ship_skeleton, hull_tone_for(prompt), use_control)
+                sheet, views = render_view_sheet(image, sheet_prompt, panel, steps, seed, ship_skeleton, hull_tone_for(prompt), use_control, is_ship)
             except Exception as exc:
                 print(f"View sheet failed, keeping the concept only: {exc}")
                 traceback.print_exc()
@@ -2855,21 +2892,28 @@ def generate_trellis2_mesh(
     if not TRELLIS_BIN.exists():
         raise RuntimeError(f"TRELLIS.2 is not installed at {TRELLIS_BIN}")
     with tempfile.TemporaryDirectory() as tmp:
-        base = Path(tmp) / "trellis"
-        command = [str(TRELLIS_BIN), str(rgba_path), "--seed", str(seed), "--output", str(base), "--pipeline-type", "1024", "--texture-size", "2048"]
+        runner, guide = [str(TRELLIS_BIN)], []
         if skeleton:
             points = Path(tmp) / "skeleton.npy"
             mesh = skeleton_mesh(skeleton)
             np.save(points, mesh.voxelized(mesh.extents.max() / 120).fill().points)
-            command = [str(TRELLIS_BIN.parent / "python"), str(ROOT / "ui" / "trellis_guided.py"), str(rgba_path), "--seed", str(seed), "--output", str(base), "--skeleton-points", str(points)]
-        run = subprocess.run(
-            command,
-            env=os.environ | {"BAKE_MAX_FACES": str(target_faces), "PYTORCH_ENABLE_MPS_FALLBACK": "1"},
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=600,
-        )
+            runner, guide = [str(TRELLIS_BIN.parent / "python"), str(ROOT / "ui" / "trellis_guided.py")], ["--skeleton-points", str(points)]
+        for resolution in ("1024", "512"):
+            base = Path(tmp) / f"trellis{resolution}"
+            try:
+                run = subprocess.run(
+                    [*runner, str(rgba_path), "--seed", str(seed), "--output", str(base), "--pipeline-type", resolution, "--texture-size", "2048", *guide],
+                    env=os.environ | {"BAKE_MAX_FACES": str(target_faces), "PYTORCH_ENABLE_MPS_FALLBACK": "1"},
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=TRELLIS_TIMEOUT,
+                )
+                break
+            except subprocess.TimeoutExpired:
+                print(f"TRELLIS.2 at {resolution} took longer than {TRELLIS_TIMEOUT} s", flush=True)
+        else:
+            raise RuntimeError(f"TRELLIS.2 took longer than {TRELLIS_TIMEOUT} s at both 1024 and 512; close other heavy apps and try again")
         glb = base.with_suffix(".glb")
         if run.returncode != 0 or not glb.exists():
             raise RuntimeError(f"TRELLIS.2 failed (exit {run.returncode}): {(run.stdout + run.stderr)[-800:]}")
@@ -2878,15 +2922,7 @@ def generate_trellis2_mesh(
     albedo = getattr(getattr(mesh.visual, "material", None), "baseColorTexture", None)
     if albedo is None:
         raise RuntimeError("TRELLIS.2 GLB has no baseColor texture")
-    mesh.apply_transform(trimesh.transformations.rotation_matrix(diagonal_yaw(mesh), [0, 1, 0]))
-    lo, hi = mesh.bounds
-    mesh.apply_translation(-(lo + hi) * 0.5)
-    extent = float((hi - lo).max())
-    if extent > 0:
-        mesh.apply_scale(3.6 / extent)
-    nose_to_pos_z = orient_ship_nose_to_pos_z(trimesh.Scene(trimesh.Trimesh(mesh.vertices, mesh.faces, process=False)))
-    if nose_to_pos_z is not None:
-        mesh.apply_transform(nose_to_pos_z)
+    face_forward(mesh)
     if target_faces >= DETAILED_FACES:
         mesh.apply_transform(straightened(mesh))
     matid_uv = texel_mask = None
@@ -2922,6 +2958,7 @@ def generate_trellis2_mesh(
             print(f"Canopy outline smoothing skipped: {exc}")
         shaded.metadata["glass_part"] = glass
     shaded.metadata["skeleton_guided"] = guided
+    shaded.metadata["trellis_resolution"] = resolution
     return shaded, albedo
 
 
@@ -2948,18 +2985,51 @@ def largest_view_crop(image: Image.Image) -> Image.Image:
     return square
 
 
-def top_view_texture(vertices: np.ndarray, top_rgba: Image.Image) -> tuple[np.ndarray, Image.Image]:
-    rgba = np.asarray(top_rgba.convert("RGBA"))
+def nose_up(top_rgba: Image.Image) -> Image.Image:
+    # shortcut: only drawings wider than tall are turned, by symmetry and the heavier stern, so a ship wider than long, nose-down or with a heavy bow can face wrong; add a flip button if one shows up
+    solid = np.asarray(top_rgba.getchannel("A")) > 128
+    if not solid.any():
+        return top_rgba
+    rows, cols = np.where(solid)
+    shape = solid[rows.min() : rows.max() + 1, cols.min() : cols.max() + 1]
+
+    def mirrored(other: np.ndarray) -> float:
+        return (shape & other).sum() / (shape | other).sum()
+
+    if shape.shape[1] <= shape.shape[0] or mirrored(shape[::-1]) < mirrored(shape[:, ::-1]) + 0.05:
+        return top_rgba
+    stern_left = cols.mean() < (cols.min() + cols.max()) / 2
+    return top_rgba.transpose(Image.Transpose.ROTATE_90 if stern_left else Image.Transpose.ROTATE_270)
+
+
+def top_and_plain_belly(rgba: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     solid = rgba[:, :, 3] > 128
     if not solid.any():
         raise ValueError("No drawing found in the top view.")
-    ys, xs = np.where(solid)
     _, (iy, ix) = distance_transform_edt(~binary_erosion(solid, iterations=2), return_indices=True)
-    filled = Image.fromarray(rgba[:, :, :3][iy, ix])
-    x, z = vertices[:, 0], vertices[:, 2]
+    top = rgba[:, :, :3][iy, ix]
+    soft = rgba.shape[1] / 25
+    return top, (gaussian_filter(top.astype(np.float32), (soft, soft, 0)) * 0.7).astype(np.uint8)
+
+
+def top_view_texture(mesh: trimesh.Trimesh, top_rgba: Image.Image) -> tuple[trimesh.Trimesh, Image.Image]:
+    drawing = top_rgba.convert("RGBA")
+    drawing.thumbnail((2048, 2048))
+    rgba = np.asarray(drawing)
+    albedo = Image.fromarray(np.hstack(top_and_plain_belly(rgba)))
+    ys, xs = np.where(rgba[:, :, 3] > 128)
+    x, z = mesh.vertices[:, 0], mesh.vertices[:, 2]
     cols = xs.max() + 0.5 - (x - x.min()) / max(np.ptp(x), 1e-6) * (xs.max() - xs.min())
     rows = ys.min() + 0.5 + (z.max() - z) / max(np.ptp(z), 1e-6) * (ys.max() - ys.min())
-    return np.c_[cols / rgba.shape[1], 1.0 - rows / rgba.shape[0]], filled
+    under = mesh.face_normals[:, 1] < -0.3
+    corners, index = np.unique(mesh.faces + len(x) * under[:, None], return_inverse=True)
+    source = corners % len(x)
+    uv = np.c_[(cols[source] / rgba.shape[1] + (corners >= len(x))) / 2, 1.0 - rows[source] / rgba.shape[0]]
+    painted = trimesh.Trimesh(mesh.vertices[source], index.reshape(-1, 3), vertex_normals=mesh.vertex_normals[source], process=False)
+    painted.visual = trimesh.visual.TextureVisuals(
+        uv=uv, material=trimesh.visual.material.PBRMaterial(baseColorTexture=albedo, metallicFactor=0.3, roughnessFactor=0.6)
+    )
+    return painted, albedo
 
 
 DETAILED_FACES = 30_000
@@ -2993,6 +3063,51 @@ def refit_large_ship(parts: trimesh.Scene, seed: int, raw_path: Path, build_hull
     return refitted, note
 
 
+class ObjMaterial(trimesh.visual.material.SimpleMaterial):
+    def to_obj(self, name: str | None = None) -> tuple[dict, str]:
+        files, name = super().to_obj(name)
+        glow = " ".join(f"{c:.4f}" for c in self.kwargs["glow"])
+        files[f"{name}.mtl"] += f"\nKe {glow}\nd {self.diffuse[3] / 255:.4f}".encode()
+        return files, name
+
+
+def with_obj_material(part: trimesh.Trimesh, name: str) -> trimesh.Trimesh:
+    pbr, colours = part.visual.material, part.visual.vertex_attributes.get("color")
+    image = pbr.baseColorTexture and pbr.baseColorTexture.convert("RGB")
+    diffuse = np.array([255] * 4 if pbr.baseColorFactor is None else pbr.baseColorFactor, np.uint8)
+    glow = np.zeros(3) if pbr.emissiveFactor is None or pbr.emissiveTexture else np.array(pbr.emissiveFactor)
+    if glow.any() and image is None:
+        diffuse[:3] = (glow * 255).round()
+    uv = part.visual.uv
+    if colours is not None:
+        corners = colours[part.faces][..., :3] / 255
+        brightest = np.take_along_axis(corners, corners.sum(axis=2).argmax(axis=1)[:, None, None], axis=1)[:, 0]
+        shade = corners.sum(axis=2) / np.maximum(brightest.sum(axis=1), 1e-6)[:, None]
+        paints, row = np.unique(brightest, axis=0, return_inverse=True)
+        ramp = np.linspace(0, 1, 128)[None, :, None] * paints[:, None]
+        image = Image.fromarray((ramp ** (1 / 2.2) * 255).round().astype(np.uint8))
+        across = (shade * 127 + 0.5) / 128
+        down = np.repeat(1 - (row.reshape(-1, 1) + 0.5) / len(paints), 3, axis=1)
+        rows, first, index = np.unique(np.stack([part.faces, across, down], axis=2).reshape(-1, 3), axis=0, return_index=True, return_inverse=True)
+        source = part.faces.reshape(-1)[first]
+        part = trimesh.Trimesh(part.vertices[source], index.reshape(-1, 3), vertex_normals=part.vertex_normals[source], process=False)
+        uv = rows[:, 1:]
+    part.visual = trimesh.visual.TextureVisuals(uv=uv, material=ObjMaterial(image=image, diffuse=diffuse, ambient=[0, 0, 0], specular=[0, 0, 0], name=name, glow=glow))
+    return part
+
+
+def obj_zip(glb: Path) -> bytes:
+    scene = trimesh.load(glb, process=False, force="scene")
+    for name, part in scene.geometry.items():
+        scene.geometry[name] = with_obj_material(part, f"{glb.stem}_{name}")
+    text, files = export_obj(scene, include_normals=True, return_texture=True, mtl_name=f"{glb.stem}.mtl")
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        for name, data in {f"{glb.stem}.obj": text, **files}.items():
+            archive.writestr(name, data)
+    return packed.getvalue()
+
+
 def generate_3d_mesh(body: dict) -> dict:
     steps = max(1, min(int(body.get("steps", 5)), 30))
     octree_resolution = max(128, min(int(body.get("octree_resolution", 256)), 384))
@@ -3012,6 +3127,12 @@ def generate_3d_mesh(body: dict) -> dict:
 
     item_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{seed}"
     pil_image, source_image_url = resolve_input_image(body, item_id)
+    source_name = Path(source_image_url).stem
+    if prompt == source_name:
+        prompt = ""
+    if prompt and not shows_a_ship(prompt, source_ship_skeleton(source_image_url) or ""):
+        print("Hull plating left off: the prompt does not name a ship")
+        material_regions = material_regions | {"plating": False}
     if engine_3d == "blueprint_mv":
         pil_image = largest_view_crop(pil_image)
     material_id_2d, matid_url = resolve_material_id_2d(body, source_image_url, item_id) if engine_3d != "blueprint_mv" else (None, None)
@@ -3027,7 +3148,7 @@ def generate_3d_mesh(body: dict) -> dict:
     with GPU_LOCK:
         t0 = time.time()
         try:
-            if remove_bg:
+            if remove_bg or engine_3d == "blueprint_mv":
                 if pil_image.mode == "RGBA" and np.asarray(pil_image.getchannel("A")).min() < 250:
                     rgba_image = pil_image
                 else:
@@ -3039,6 +3160,8 @@ def generate_3d_mesh(body: dict) -> dict:
             else:
                 rgba_image = pil_image.convert("RGBA")
 
+            if engine_3d == "blueprint_mv":
+                rgba_image = nose_up(rgba_image)
             rgba_image.save(OUT / rgba_name)
             for view, view_image in view_images.items():
                 if view_image is None:
@@ -3066,14 +3189,16 @@ def generate_3d_mesh(body: dict) -> dict:
                     material_id_2d=material_id_2d,
                     material_regions=material_regions,
                 )
+                stand_level(out_mesh)
                 engine_label = "SF3D (Stable Fast 3D 3.75G)"
             elif engine_3d == "blueprint_mv":
                 top = prepare_square_rgba(rgba_image, target_size=1024)
+                belly = Image.fromarray(np.dstack([top_and_plain_belly(np.asarray(top))[1], np.asarray(top.getchannel("A"))]))
                 for dtype in (None, torch.float32):
                     pipeline = get_hunyuan_pipeline(dtype=dtype, variant_key="mv")
                     try:
                         mesh = pipeline(
-                            image={"front": top, "back": ImageOps.mirror(top)},
+                            image={"front": top, "back": ImageOps.mirror(belly)},
                             num_inference_steps=30,
                             octree_resolution=octree_resolution,
                             num_chunks=20000,
@@ -3093,16 +3218,13 @@ def generate_3d_mesh(body: dict) -> dict:
                 ship *= 3.6 / max(float(np.ptp(ship, axis=0).max()), 1e-6)
                 out_mesh = trimesh.Trimesh(vertices=ship, faces=dec_faces, process=True)
                 out_mesh.fix_normals()
-                uv, albedo_image = top_view_texture(np.asarray(out_mesh.vertices), rgba_image)
-                out_mesh.visual = trimesh.visual.TextureVisuals(
-                    uv=uv, material=trimesh.visual.material.PBRMaterial(baseColorTexture=albedo_image, metallicFactor=0.3, roughnessFactor=0.6)
-                )
+                out_mesh, albedo_image = top_view_texture(out_mesh, rgba_image)
                 engine_label = "Hunyuan3D-2mv (blueprint top view) + top projection"
             elif engine_3d == "trellis2":
                 unload_models(hunyuan=True, sf3d=True, rembg=False, zimage=False)
                 guide = source_ship_skeleton(source_image_url) if body.get("skeleton_guide") else None
                 out_mesh, albedo_image = generate_trellis2_mesh(OUT / rgba_name, seed, target_faces, material_id_2d, material_regions, guide)
-                engine_label = f"TRELLIS.2-4B (1024, PBR 2K{', ' + guide + ' guide' if out_mesh.metadata.get('skeleton_guided') else ''})"
+                engine_label = f"TRELLIS.2-4B ({out_mesh.metadata.get('trellis_resolution', '1024')}, PBR 2K{', ' + guide + ' guide' if out_mesh.metadata.get('skeleton_guided') else ''})"
             else:
                 mv_label = f"Hunyuan3D-2mv (front + {' + '.join(view_rgbas)})"
                 hunyuan_rgba = prepare_square_rgba(rgba_image, target_size=1024)
@@ -3155,7 +3277,7 @@ def generate_3d_mesh(body: dict) -> dict:
 
                 unload_models(hunyuan=True, sf3d=False, rembg=False, zimage=False)
 
-                if engine_3d in ("hunyuan_sf3d", "hunyuan2_sf3d"):
+                if use_views or engine_3d in ("hunyuan_sf3d", "hunyuan2_sf3d"):
                     sf3d_model = get_sf3d_pipeline()
                     scene_codes, global_dict = run_sf3d_triplane_encoding(sf3d_model, rgba_image)
                     with torch.no_grad():
@@ -3194,7 +3316,7 @@ def generate_3d_mesh(body: dict) -> dict:
                     )
                 else:
                     out_mesh, albedo_image = apply_baked_texture(out_mesh, rgba_image)
-                    engine_label = f"{mv_label} + Sci-Fi Atlas" if hy_variant == "mv" else "Hunyuan3D-2mini + Sci-Fi Atlas"
+                    engine_label = "Hunyuan3D-2mini + Sci-Fi Atlas"
 
             albedo_image.save(OUT / tex_name)
             spin_status = out_mesh.metadata.pop("spin_status", None)
@@ -3214,7 +3336,6 @@ def generate_3d_mesh(body: dict) -> dict:
                 out_mesh.metadata.update(as_generated)
                 parts = studio_parts(out_mesh)
             parts.export(str(OUT / glb_name), file_type="glb", extension_webp=refitted)
-            out_mesh.export(str(OUT / obj_name), file_type="obj")
             shown = list(parts.geometry.values()) if refitted else [out_mesh]
             secs = round(time.time() - t0, 2)
         finally:
@@ -3224,7 +3345,8 @@ def generate_3d_mesh(body: dict) -> dict:
         "id": item_id,
         "mode": mode,
         "name": glb_name,
-        "prompt": prompt or Path(source_image_url).stem,
+        "prompt": prompt,
+        "title": prompt or source_name,
         "source_image_url": source_image_url,
         "rgba_image_url": f"/outputs/{rgba_name}",
         "rear_rgba_url": f"/outputs/{item_id}.rear.rgba.png" if "rear" in view_rgbas else None,
@@ -3252,6 +3374,93 @@ def generate_3d_mesh(body: dict) -> dict:
     return meta
 
 
+CODE_MODELS = {
+    "probe": ("Espionage Probe", build_probe, {"reach": (float, 0.5, 1.5)}),
+    "satellite": ("Solar Satellite", build_satellite, {"panels": (int, 1, 6)}),
+    "turret": ("Plasma Turret", build_defence_turret, RECIPE),
+    "warship": ("Warship", build_warship, WARSHIP_RECIPE),
+    "building": ("Building", build_building, BUILDING_RECIPE),
+}
+
+
+def code_option(name: str, rule, raw):
+    if rule == "colour":
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", str(raw)):
+            raise ValueError(f"{name} colour must look like #961e1a.")
+        return raw
+    kind, least, most = rule
+    try:
+        value = kind(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be a number.") from None
+    if not least <= value <= most:
+        raise ValueError(f"{name} must be between {least} and {most}.")
+    return value
+
+
+def colour_bytes(colour: str) -> tuple[int, ...]:
+    return tuple(bytes.fromhex(colour[1:]))
+
+
+def read_code_recipe(body: dict) -> dict:
+    prompt = str(body.get("prompt") or "").strip()
+    at = turret_at(prompt)
+    building = building_named(prompt, lambda phrase: turret_at(phrase) is not None or shows_a_ship(phrase)) is not None
+    ship = not building and shows_a_ship(prompt[:at])
+    if prompt and at is None and not ship and not building:
+        raise ValueError(f"Only turrets, wedge-shaped warships and these buildings can be rebuilt in code so far: {', '.join(BUILDINGS)}. This prompt describes none of them.")
+    image, _ = resolve_input_image({"source_url": body.get("source_url")}, "")
+    with image:
+        model, read = ("building", read_building) if building else ("warship", read_warship) if ship or not prompt else ("turret", read_turret)
+        try:
+            recipe, guessed, limited = read(image, prompt)
+        except ValueError:
+            if ship or building:
+                raise
+            model, (recipe, guessed, limited) = "turret", read_turret(image, prompt)
+    return {"model": model, "options": recipe, "guessed": guessed, "limited": limited, "unnamed": not prompt}
+
+
+def build_code_model(body: dict) -> dict:
+    model = str(body.get("model", ""))
+    if model not in CODE_MODELS:
+        raise ValueError(f"Unknown code-built model: {model}")
+    title, build, rules = CODE_MODELS[model]
+    options = {name: code_option(name, rule, body[name]) for name, rule in {"paint": "colour", **rules}.items() if name in body}
+    raw_seed = str(body.get("seed") or "").strip()
+    seed = int(raw_seed) if raw_seed.isdecimal() else random.randint(0, 2**31 - 1)
+    with GPU_LOCK:
+        started = time.time()
+        item_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{model}-{seed}"
+        scene = build(seed, **{name: colour_bytes(value) if isinstance(value, str) else value for name, value in options.items()})
+        scene.export(str(OUT / f"{item_id}.glb"), file_type="glb", extension_webp=True)
+        seconds = round(time.time() - started, 2)
+    meta = {
+        "id": item_id,
+        "mode": "code",
+        "name": f"{item_id}.glb",
+        "title": title,
+        "glb_url": f"/outputs/{item_id}.glb",
+        "vertices": sum(len(g.vertices) for g in scene.geometry.values()),
+        "faces": sum(len(g.faces) for g in scene.geometry.values()),
+        "extents": [round(float(x), 3) for x in scene.extents],
+        "seed": seed,
+        "code": {"model": model, **options},
+        "seconds": seconds,
+        "engine": "Built in code",
+        "created_at": time.time(),
+    }
+    (OUT / f"{item_id}.json").write_text(json.dumps(meta, indent=2))
+    return meta
+
+
+def built_in_code(glb_name: str) -> bool:
+    try:
+        return json.loads((OUT / glb_name).with_suffix(".json").read_text()).get("mode") == "code"
+    except (OSError, ValueError):
+        return False
+
+
 def generate_text_to_3d(body: dict) -> dict:
     prompt = str(body.get("prompt", "")).strip()[:2000]
     if not prompt:
@@ -3262,7 +3471,7 @@ def generate_text_to_3d(body: dict) -> dict:
     material_regions = body.get("material_regions") if isinstance(body.get("material_regions"), dict) else {}
     concept_prompt = prompt
     rear_view = bool(body.get("rear_view", False))
-    if auto_isolate and not rear_view and "white background" not in prompt.lower():
+    if auto_isolate and "white background" not in prompt.lower():
         concept_prompt = (
             f"{prompt}, isolated centered 3D asset on solid plain white studio background, "
             "isometric 3/4 view, sharp edges, no ground shadows"
@@ -3378,6 +3587,42 @@ def rear_nozzles(scene: trimesh.Scene, grid: int = 240, samples: int = 1_000_000
             paired += [f, mate]
     centred = [f for f in found if abs(f[0] - centre[0]) < tol][:1]
     return paired + centred
+
+
+def camera_tilt(mesh: trimesh.Trimesh) -> float:
+    # shortcut: the largest flat surface facing up and forward is taken as level, so a steep roof, pyramid or ridged hull can come out leaning; add an off switch if one shows up
+    outward = np.sum(mesh.face_normals * (mesh.triangles_center - mesh.centroid), axis=1).mean()
+    normals = mesh.face_normals * (1 if outward >= 0 else -1)
+    angles = np.radians(np.arange(66))
+    ups = np.stack([np.zeros(66), np.cos(angles), -np.sin(angles)], axis=1)
+    level = np.exp((normals @ ups.T - 1) / (1 - np.cos(np.radians(12)))).T @ mesh.area_faces / mesh.area
+    best = int(level.argmax())
+    return float(angles[best]) if level[best] > max(2 * level[0], 0.03) else 0.0
+
+
+def face_forward(mesh: trimesh.Trimesh) -> np.ndarray:
+    turn = trimesh.transformations.rotation_matrix(diagonal_yaw(mesh), [0, 1, 0])
+    mesh.apply_transform(turn)
+    lo, hi = mesh.bounds
+    scale = 3.6 / max(float((hi - lo).max()), 1e-6)
+    fit = trimesh.transformations.scale_and_translate(scale, -(lo + hi) * 0.5 * scale)
+    mesh.apply_transform(fit)
+    nose = orient_ship_nose_to_pos_z(trimesh.Scene(trimesh.Trimesh(mesh.vertices, mesh.faces, process=False)))
+    if nose is None:
+        return fit @ turn
+    mesh.apply_transform(nose)
+    return nose @ fit @ turn
+
+
+def stand_level(mesh: trimesh.Trimesh) -> None:
+    lean = trimesh.transformations.rotation_matrix(camera_tilt(mesh), [1, 0, 0])
+    mesh.apply_transform(lean)
+    moved = face_forward(mesh) @ lean
+    if mesh.metadata.get("spin_part") is not None:
+        faces, frame = mesh.metadata["spin_part"]
+        placed = moved @ frame
+        placed[:3, :3] /= np.linalg.norm(placed[:3, :3], axis=0)
+        mesh.metadata["spin_part"] = faces, placed
 
 
 def orient_ship_nose_to_pos_z(scene: trimesh.Scene) -> np.ndarray | None:
@@ -3934,6 +4179,9 @@ def export_to_ogame(body: dict) -> dict:
     models_dir = Path(OGAME_MODELS_DIR)
     models_dir.mkdir(parents=True, exist_ok=True)
     target_path = models_dir / f"{ship_type}.glb"
+    if built_in_code(glb_name):
+        shutil.copyfile(OUT / glb_name, target_path)
+        return {"success": True, "shipType": ship_type, "targetPath": str(target_path)}
     scene = trimesh.load(OUT / glb_name, force="scene")
     drop_floating_debris(scene)
     orient_ship_nose_to_pos_z(scene)
@@ -3962,6 +4210,7 @@ def delete_output_item(body: dict) -> dict:
         f"{item_id}.glb",
         f"{item_id}.raw.glb",
         f"{item_id}.obj",
+        f"{item_id}.mtl",
         f"{item_id}.rgba.png",
         f"{item_id}.texture.png",
         f"{item_id}.source.png",
@@ -4151,6 +4400,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/outputs/"):
             fname = path[len("/outputs/") :]
             target = OUT / fname
+            if SAFE_NAME.match(fname) and target.suffix == ".obj" and (model := target.with_suffix(".glb")).is_file():
+                return self.send(200, obj_zip(model), "application/zip", {"content-disposition": f'attachment; filename="{model.stem}-obj.zip"'})
             if SAFE_NAME.match(fname) and target.is_file():
                 extra = {"content-disposition": f'attachment; filename="{fname}"'} if "dl=1" in self.path else None
                 return self.send(200, target.read_bytes(), mime_for(target), extra)
@@ -4179,6 +4430,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, generate_3d_mesh(body))
             if path == "/api/text-to-3d":
                 return self.json(200, generate_text_to_3d(body))
+            if path == "/api/read-code-recipe":
+                return self.json(200, read_code_recipe(body))
+            if path == "/api/build-in-code":
+                return self.json(200, build_code_model(body))
             if path == "/api/export-to-ogame":
                 return self.json(200, export_to_ogame(body))
             if path == "/api/delete":

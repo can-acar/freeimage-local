@@ -175,9 +175,208 @@ class OutputFilesTest(unittest.TestCase):
             self.assertEqual(concept.size, (512, 512))
 
     def test_rear_view_prompt_drops_view_clauses_but_keeps_the_ship(self):
-        sheet = serve.rear_view_sheet_prompt("Heavy cruiser seen from a front-left 3/4 isometric angle, twin rear engines, isolated on white background")
+        sheet = serve.rear_view_sheet_prompt("Heavy cruiser seen from a front-left 3/4 isometric angle, twin rear engines, isolated on white background", True)
         subject = sheet.split("The spaceship: ", 1)[1].split(". Again:", 1)[0]
         self.assertEqual(subject, "Heavy cruiser, twin rear engines")
+
+    def test_only_ships_are_called_a_spaceship_in_the_view_sheet(self):
+        turret = "Heavy planetary defense twin plasma cannon turret on an octagonal bunker base, isometric 3/4 view"
+        for prompt, skeleton, want in (
+            (turret, "", False),
+            ("Crystal refinery building with glowing prism", "", False),
+            ("Compact reconnaissance probe drone", "", False),
+            ("Heavy cruiser", "", True),
+            ("Small mining ship", "", True),
+            ("Kırmızı bir gemi", "", True),
+            ("Two starfighters", "", True),
+            ("Sci-fi carrier", "", True),
+            ("Mining hauler", "", True),
+            ("Uzay mekiği", "", True),
+            ("Large cargo", "", True),
+            ("Recycler with scoop arms", "", True),
+            ("Large cargo container", "", False),
+            ("Anti-ship missile turret", "", False),
+            ("Pressure vessel reactor", "", False),
+            ("Gemini satellite of fine craftsmanship", "", False),
+            (turret, "cruiser", True),
+        ):
+            with self.subTest(prompt=prompt, skeleton=skeleton):
+                self.assertEqual(serve.shows_a_ship(prompt, skeleton), want)
+                sent = []
+
+                def blank(prompt, w, h, *rest, **named):
+                    sent.append(prompt)
+                    return Image.new("RGB", (w, h), "white"), serve.SD_ENGINE_LABEL
+
+                with mock.patch.object(serve, "render_2d", side_effect=blank), mock.patch.object(serve, "ensure_sd_server", return_value=True), mock.patch.object(serve, "controlnet_ready", return_value=False):
+                    serve.generate_2d_image({"prompt": prompt, "width": 512, "height": 512, "seed": 3, "rear_view": True, "ship_skeleton": skeleton})
+                self.assertEqual("spaceship" in sent[1] and "engine nozzles" in sent[1], want)
+                self.assertIn(prompt.split(",")[0], sent[1])
+
+    def test_an_object_keeps_a_square_side_view_and_loses_a_rear_view_that_repeats_it(self):
+        def sheet_with(rear_box, side_box):
+            def draw(w, h):
+                p = w // 3
+                sheet = Image.new("RGB", (w, h), "white")
+                sheet.paste((200, 40, 40), (40, 220, p - 40, 330))
+                for panel, colour, boxes in ((1, (40, 40, 200), rear_box), (2, (40, 200, 40), side_box)):
+                    for x0, y0, x1, y1 in boxes:
+                        sheet.paste(colour, (panel * p + x0, y0, panel * p + x1, y1))
+                return sheet
+
+            return draw
+
+        gun_left = [(100, 150, 300, 220), (240, 220, 400, 400)]
+        gun_right = [(200, 150, 400, 220), (100, 220, 260, 400)]
+        tower = [(200, 60, 300, 450)]
+        for case, rear, want_rear in (("different", tower, True), ("same", gun_left, False), ("mirrored", gun_right, False)):
+            with self.subTest(case), mock.patch.object(serve, "render_2d", side_effect=concept_then_sheet(sheet_with(rear, gun_left))):
+                meta = serve.generate_2d_image({"prompt": "plasma turret", "width": 512, "height": 512, "seed": 4, "rear_view": True})
+                self.assertIsNotNone(meta["side_url"])
+                self.assertEqual(meta["rear_url"] is not None, want_rear)
+
+    def test_every_multi_view_shape_is_painted_from_its_views(self):
+        import trimesh
+
+        box = trimesh.creation.box(extents=[1.0, 0.5, 2.0])
+        ref = mock.Mock()
+        ref.v_pos.detach().cpu().numpy.return_value = box.vertices
+        ref.t_pos_idx.detach().cpu().numpy.return_value = box.faces
+        sf3d = mock.Mock(**{"triplane_to_meshes.return_value": [ref]})
+        painted = trimesh.Trimesh(box.vertices, box.faces)
+        drawing = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        drawing.paste((90, 60, 200, 255), (8, 16, 56, 48))
+        for engine in ("hunyuan_pbr", "hunyuan_sf3d"):
+            for asked, views in ((True, True), (True, False), (False, False)):
+                with self.subTest(engine=engine, asked=asked, views=views):
+                    drawing.save(OUT_DIR / "gun.png")
+                    for view in ("rear", "side"):
+                        (OUT_DIR / f"gun.{view}.png").unlink(missing_ok=True)
+                        if views:
+                            Image.new("RGB", (64, 64), (90, 60, 200)).save(OUT_DIR / f"gun.{view}.png")
+                    with (
+                        mock.patch.object(serve, "get_hunyuan_pipeline", return_value=lambda **kw: [box.copy()]),
+                        mock.patch.object(serve, "clean_trimesh", side_effect=lambda m: m),
+                        mock.patch.object(serve, "unload_models"),
+                        mock.patch.object(serve, "get_background_remover", return_value=lambda image: image),
+                        mock.patch.object(serve, "get_sf3d_pipeline", return_value=sf3d),
+                        mock.patch.object(serve, "run_sf3d_triplane_encoding", return_value=([], {})),
+                        mock.patch.object(serve, "bake_sf3d_triplane_onto_mesh", return_value=(painted.copy(), Image.new("RGB", (8, 8)))) as bake,
+                    ):
+                        meta = serve.generate_3d_mesh({"source_url": "/outputs/gun.png", "engine_3d": engine, "rear_view": asked, "seed": 6})
+                    self.assertEqual(bake.called, asked or engine == "hunyuan_sf3d")
+                    self.assertEqual("Atlas" in meta["engine"], not bake.called)
+                    if views:
+                        self.assertEqual(bake.call_args.kwargs["rear_rgba"].size, (64, 64))
+                        self.assertEqual(bake.call_args.kwargs["side_rgba"].size, (64, 64))
+
+    def test_the_obj_download_packs_the_shown_model_with_its_colours(self):
+        import http.client
+        import io
+        import tempfile
+        import threading
+        import zipfile
+
+        import numpy as np
+        import trimesh
+        from trimesh.visual.material import PBRMaterial
+
+        def box(at, material, colours=None):
+            part = trimesh.creation.box(transform=trimesh.transformations.translation_matrix([at, 0, 0]))
+            part.visual = trimesh.visual.TextureVisuals(uv=np.full((8, 2), 0.5), material=material)
+            if colours is not None:
+                part.visual.vertex_attributes["color"] = np.array(colours, np.uint8)
+            return part
+
+        for item, paint in {"red": (200, 10, 10), "blue": (10, 10, 200)}.items():
+            scene = trimesh.Scene()
+            scene.add_geometry(box(0, PBRMaterial(baseColorTexture=Image.new("RGB", (8, 8), paint))), geom_name="geometry_0")
+            scene.add_geometry(box(2, PBRMaterial(), [[255, 128, 0, 255]] * 4 + [[51, 26, 0, 255]] * 4), geom_name="fittings_0")
+            scene.add_geometry(box(4, PBRMaterial(baseColorFactor=[0, 0, 0, 255], emissiveFactor=[1.0, 0.6, 0.2])), geom_name="windows")
+            scene.add_geometry(box(6, PBRMaterial(baseColorFactor=[0, 0, 0, 255], emissiveFactor=[0.2, 0.8, 1.0])), geom_name="nozzle_glow")
+            scene.add_geometry(box(8, PBRMaterial(baseColorFactor=[184, 219, 255, 51], alphaMode="BLEND")), geom_name="glass")
+            scene.add_geometry(box(10, PBRMaterial(baseColorTexture=Image.new("RGB", (8, 8), "white"), emissiveFactor=[0.06, 0.08, 0.1])), geom_name="glass_bulkhead")
+            scene.export(str(OUT_DIR / f"{item}.glb"))
+        (OUT_DIR / "red.obj").write_text("an old file from before the hull was rebuilt")
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def download(name):
+            link = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
+            self.addCleanup(link.close)
+            link.request("GET", f"/outputs/{name}?dl=1")
+            reply = link.getresponse()
+            return reply, reply.read()
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for item in ("red", "blue"):
+            reply, data = download(f"{item}.obj")
+            self.assertEqual((reply.status, reply.headers["content-type"], reply.headers["content-disposition"]), (200, "application/zip", f'attachment; filename="{item}-obj.zip"'))
+            zipfile.ZipFile(io.BytesIO(data)).extractall(folder)
+        for item, paint in {"red": (200, 10, 10), "blue": (10, 10, 200)}.items():
+            loaded = {g.visual.material.name: g for g in trimesh.load(folder / f"{item}.obj", force="scene").geometry.values()}
+            self.assertEqual(sorted(loaded), [f"{item}_{n}" for n in ("fittings_0", "geometry_0", "glass", "glass_bulkhead", "nozzle_glow", "windows")])
+            self.assertEqual({len(g.faces) for g in loaded.values()}, {12})
+            self.assertEqual(loaded[f"{item}_geometry_0"].visual.material.image.convert("RGB").getpixel((4, 4)), paint)
+            self.assertEqual(loaded[f"{item}_windows"].visual.material.diffuse[:3].tolist(), [255, 153, 51])
+            self.assertEqual(loaded[f"{item}_glass_bulkhead"].visual.material.diffuse[:3].tolist(), [255, 255, 255])
+            fitting = loaded[f"{item}_fittings_0"]
+            shades = fitting.visual.to_color().vertex_colors[:, :3].astype(int)
+            for vertex, shade in zip(fitting.vertices, shades):
+                linear = np.array([255, 128, 0] if vertex[0] < 2 else [51, 26, 0]) / 255
+                np.testing.assert_allclose(shade, linear ** (1 / 2.2) * 255, atol=4)
+            self.assertIn("d 0.2000", (folder / f"{item}.mtl").read_text().split(f"newmtl {item}_glass\n")[1].split("newmtl")[0])
+        for name in ("missing.obj", "/", ""):
+            self.assertEqual(download(name)[0].status, 404)
+
+    def test_deleting_an_item_removes_the_obj_files_of_older_versions(self):
+        for name in ("red.obj", "red.mtl", "blue.obj"):
+            (OUT_DIR / name).write_text("x")
+        serve.delete_output_item({"id": "red"})
+        self.assertEqual([f.name for f in OUT_DIR.iterdir()], ["blue.obj"])
+
+    def test_hull_plating_is_kept_off_objects_that_are_not_ships(self):
+        import trimesh
+
+        box = trimesh.creation.box()
+        (OUT_DIR / "skel.json").write_text(json.dumps({"ship_skeleton": "cruiser"}))
+        for name in ("plain", "skel"):
+            Image.new("RGBA", (64, 64), (90, 60, 200, 255)).save(OUT_DIR / f"{name}.png")
+        for prompt, source, asked, want in (
+            ("plasma turret", "plain", True, False),
+            ("plasma turret", "skel", True, True),
+            ("heavy cruiser", "plain", True, True),
+            ("heavy cruiser", "plain", False, False),
+            ("", "plain", True, True),
+        ):
+            with self.subTest(prompt=prompt, source=source, asked=asked), mock.patch.object(serve, "unload_models"), mock.patch.object(serve, "generate_sf3d_mesh_and_texture", return_value=(box.copy(), Image.new("RGB", (8, 8)))) as made:
+                serve.generate_3d_mesh({"source_url": f"/outputs/{source}.png", "prompt": prompt, "engine_3d": "sf3d", "remove_bg": False, "material_regions": {"plating": asked, "hull": "auto"}})
+                self.assertEqual(made.call_args.kwargs["material_regions"], {"plating": want, "hull": "auto"})
+
+    def test_a_ship_made_without_a_prompt_keeps_its_plating_when_rendered_again(self):
+        import trimesh
+
+        Image.new("RGBA", (64, 64), (90, 60, 200, 255)).save(OUT_DIR / "largeCargo.png")
+        body = {"source_url": "/outputs/largeCargo.png", "engine_3d": "sf3d", "remove_bg": False, "material_regions": {"plating": True}}
+        with mock.patch.object(serve, "unload_models"), mock.patch.object(serve, "generate_sf3d_mesh_and_texture", side_effect=lambda *a, **k: (trimesh.creation.box(), Image.new("RGB", (8, 8)))) as made:
+            for prompt in ("", "largeCargo"):
+                with self.subTest(prompt=prompt):
+                    item = serve.generate_3d_mesh(body | {"prompt": prompt})
+                    self.assertEqual((item["prompt"], item["title"]), ("", "largeCargo"))
+                    self.assertTrue(made.call_args.kwargs["material_regions"]["plating"])
+
+    def test_the_concept_gets_a_white_background_with_and_without_extra_views(self):
+        for rear_view in (True, False):
+            for prompt, isolate, want in (("plasma turret", True, 1), ("plasma turret on a white background", True, 1), ("plasma turret", False, 0)):
+                with self.subTest(prompt=prompt, isolate=isolate, rear_view=rear_view), mock.patch.object(serve, "generate_2d_image", return_value={"url": "/outputs/x.png", "seed": 1}) as drawn, mock.patch.object(serve, "generate_3d_mesh", side_effect=InterruptedError):
+                    with self.assertRaises(InterruptedError):
+                        serve.generate_text_to_3d({"prompt": prompt, "rear_view": rear_view, "auto_isolate_prompt": isolate, "engine_3d": "hunyuan_sf3d"})
+                    sent = drawn.call_args.args[0]["prompt"]
+                    self.assertEqual(sent.count("white"), want)
+                    self.assertNotIn("white studio", serve.rear_view_sheet_prompt(sent, False).split("The object: ")[1])
 
     def test_rear_camera_fit_stays_away_from_the_front_camera(self):
         import numpy as np
@@ -957,6 +1156,66 @@ class SkeletonSpinSeedTest(unittest.TestCase):
         self.assertFalse(serve.skeleton_spin_mask("cruiser", 256, 256).any())
 
 
+class Sf3dTiltTest(unittest.TestCase):
+    def turret(self):
+        import trimesh
+
+        def at(part, x, y, z):
+            part.apply_translation([x, y, z])
+            return part
+
+        return trimesh.util.concatenate([
+            at(trimesh.creation.box(extents=[2.0, 0.4, 1.8]), 0, 0.2, 0),
+            at(trimesh.creation.box(extents=[0.6, 0.6, 0.6]), 0, 0.7, 0),
+            at(trimesh.creation.box(extents=[0.3, 0.3, 1.4]), 0, 1.0, 0.3),
+        ])
+
+    def test_a_shape_leaning_with_the_drawing_is_stood_level(self):
+        import numpy as np
+        import trimesh
+
+        turn = trimesh.transformations.rotation_matrix
+        for lean in (0, 25, 35, 50):
+            with self.subTest(lean=lean):
+                mesh = self.turret()
+                frame = turn(0.0, [0, 1, 0])
+                frame[:3, 3] = [0.0, 1.0, 1.0]
+                back = turn(np.radians(-lean), [1, 0, 0])
+                mesh.apply_transform(back)
+                self.assertAlmostEqual(float(np.degrees(serve.camera_tilt(mesh))), lean, delta=1)
+                marked = np.zeros(len(mesh.faces), bool)
+                mesh.metadata["spin_part"] = marked, back @ frame
+                pivot = mesh.triangles_center[-1] - (back @ frame)[:3, 3]
+                serve.stand_level(mesh)
+                kept, placed = mesh.metadata["spin_part"]
+                self.assertIs(kept, marked)
+                np.testing.assert_allclose(placed[:3, :3] @ placed[:3, :3].T, np.eye(3), atol=1e-6)
+                np.testing.assert_allclose(np.abs(placed[:3, 1]), [0, 1, 0], atol=0.03)
+                scale = 3.6 / max(self.turret().extents)
+                self.assertAlmostEqual(float(np.linalg.norm(mesh.triangles_center[-1] - placed[:3, 3])), scale * float(np.linalg.norm(pivot)), delta=1e-4)
+                np.testing.assert_allclose(mesh.extents, self.turret().extents * scale, atol=0.1)
+                floor = mesh.triangles_center[:, 1] < mesh.bounds[0, 1] + 0.05
+                self.assertAlmostEqual(float(mesh.area_faces[floor].sum()), 3.6 * scale**2, delta=0.6)
+
+    def test_a_shape_without_level_surfaces_stays_as_drawn(self):
+        import trimesh
+
+        self.assertEqual(serve.camera_tilt(trimesh.creation.icosphere(subdivisions=4)), 0.0)
+
+    def test_the_sf3d_engine_delivers_a_level_model(self):
+        import numpy as np
+        import trimesh
+
+        mesh = self.turret()
+        mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(-35), [1, 0, 0]))
+        Image.new("RGBA", (64, 64), (90, 60, 200, 255)).save(OUT_DIR / "plain.png")
+        with mock.patch.object(serve, "unload_models"), mock.patch.object(serve, "generate_sf3d_mesh_and_texture", return_value=(mesh, Image.new("RGB", (8, 8)))):
+            item = serve.generate_3d_mesh({"source_url": "/outputs/plain.png", "engine_3d": "sf3d", "remove_bg": False})
+        shown = trimesh.load(OUT_DIR / item["name"], force="mesh")
+        up = np.abs(shown.face_normals[:, 1]) > 0.99
+        self.assertGreater(float(shown.area_faces[up].sum() / shown.area), 0.4)
+
+
 class BlueprintSheetTest(unittest.TestCase):
     def test_crop_picks_the_biggest_drawing_on_a_white_sheet(self):
         import numpy as np
@@ -972,6 +1231,7 @@ class BlueprintSheetTest(unittest.TestCase):
 
     def test_nose_up_top_view_lands_nose_forward_and_paints_from_the_top_view(self):
         import numpy as np
+        import trimesh
         rotation = serve.BLUEPRINT_NOSE_UP_TO_SHIP
         self.assertAlmostEqual(float(np.linalg.det(rotation)), 1.0)
         nose_up_tip, camera_side = np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
@@ -983,7 +1243,8 @@ class BlueprintSheetTest(unittest.TestCase):
         top[30:90, 30:50, :3] = [0, 255, 0]
         top[30:90, 50:70, :3] = [0, 0, 255]
         verts = np.array([[0.0, 0.0, 1.0], [0.9, 0.0, -1.0], [-0.9, 0.0, -1.0]])
-        uv, texture = serve.top_view_texture(verts, Image.fromarray(top))
+        painted, texture = serve.top_view_texture(trimesh.Trimesh(verts, [[0, 1, 2], [0, 2, 1]], process=False), Image.fromarray(top))
+        uv = painted.visual.uv[painted.faces[0]]
         pixels = np.asarray(texture)
         def colour_at(u, v):
             return tuple(pixels[int((1 - v) * pixels.shape[0]), int(u * pixels.shape[1])])
@@ -991,6 +1252,79 @@ class BlueprintSheetTest(unittest.TestCase):
         self.assertEqual(colour_at(*uv[1]), (0, 255, 0))
         self.assertEqual(colour_at(*uv[2]), (0, 0, 255))
         self.assertEqual(colour_at(*(0.75 * uv[1] + 0.25 * uv[2])), (0, 255, 0))
+
+    def test_a_sideways_top_view_is_turned_nose_up(self):
+        import numpy as np
+        from PIL import ImageDraw
+        upright = Image.new("RGBA", (300, 300))
+        draw = ImageDraw.Draw(upright)
+        draw.polygon([(150, 20), (210, 240), (90, 240)], fill=(120, 120, 120, 255))
+        draw.rectangle((80, 200, 100, 270), fill=(60, 60, 60, 255))
+        draw.rectangle((200, 200, 220, 270), fill=(60, 60, 60, 255))
+        for turn in (None, Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270):
+            with self.subTest(turn=turn):
+                drawn = upright if turn is None else upright.transpose(turn)
+                np.testing.assert_array_equal(np.asarray(serve.nose_up(drawn)), np.asarray(upright))
+        square = Image.new("RGBA", (60, 60), (90, 90, 90, 255))
+        self.assertIs(serve.nose_up(square), square)
+        side_module = Image.new("RGBA", (600, 600))
+        draw = ImageDraw.Draw(side_module)
+        draw.rectangle((200, 60, 300, 540), fill=(120, 120, 120, 255))
+        draw.rectangle((300, 270, 340, 330), fill=(120, 120, 120, 255))
+        self.assertIs(serve.nose_up(side_module), side_module)
+        empty = Image.new("RGBA", (60, 60))
+        self.assertIs(serve.nose_up(empty), empty)
+
+    def test_the_belly_does_not_repeat_the_details_drawn_on_top(self):
+        import numpy as np
+        import trimesh
+        top = np.full((200, 200, 4), [150, 150, 150, 255], np.uint8)
+        top[96:104, 96:104, :3] = [255, 0, 0]
+        plate = trimesh.creation.box(extents=[2.0, 0.2, 2.0]).subdivide().subdivide()
+        painted, texture = serve.top_view_texture(plate, Image.fromarray(top))
+        np.testing.assert_allclose(painted.triangles, plate.triangles)
+        pixels, colours = np.asarray(texture).astype(int), {}
+        for side in (1, -1):
+            facing = painted.face_normals[:, 1] * side > 0.9
+            uv = painted.visual.uv[painted.faces[facing]].mean(axis=1)
+            middle = np.array([(uv[:, 0].min() + uv[:, 0].max()) / 2, 0.5])
+            colours[side] = pixels[int((1 - middle[1]) * 200), int(middle[0] * 400)]
+        self.assertEqual(colours[1].tolist(), [255, 0, 0])
+        self.assertLess(np.ptp(colours[-1]), 60)
+        self.assertLess(colours[-1].max(), 150)
+
+    def test_a_huge_blueprint_keeps_its_texture_within_gpu_limits(self):
+        import trimesh
+        _, texture = serve.top_view_texture(trimesh.creation.box(), Image.new("RGBA", (4900, 4900), (90, 90, 90, 255)))
+        self.assertEqual(texture.size, (4096, 2048))
+
+    def test_the_blueprint_engine_turns_the_drawing_before_building(self):
+        import numpy as np
+        import trimesh
+        from PIL import ImageDraw
+        drawing = Image.new("RGB", (300, 300), "white")
+        ImageDraw.Draw(drawing).polygon([(280, 150), (40, 220), (40, 80)], fill=(90, 90, 90))
+        ImageDraw.Draw(drawing).rectangle((96, 146, 104, 154), fill=(190, 20, 20))
+        drawing.save(OUT_DIR / "side.png")
+        seen, redness = [], {}
+
+        def pipeline(image, **named):
+            seen.append(np.asarray(image["front"].getchannel("A")) > 128)
+            np.testing.assert_array_equal(np.asarray(image["back"].getchannel("A")) > 128, seen[0][:, ::-1])
+            for side, view in image.items():
+                pixels = np.asarray(view.convert("RGB")).astype(int)
+                redness[side] = (pixels[:, :, 0] - pixels[:, :, 1]).max()
+            return [trimesh.creation.box(extents=[0.5, 1.0, 0.2])]
+
+        cut_out = lambda image: Image.fromarray(np.dstack([np.asarray(image), np.where(np.asarray(image).min(axis=2) < 200, 255, 0).astype(np.uint8)]))
+        with mock.patch.object(serve, "get_hunyuan_pipeline", return_value=pipeline), mock.patch.object(serve, "unload_models"), mock.patch.object(serve, "get_background_remover", return_value=cut_out):
+            item = serve.generate_3d_mesh({"source_url": "/outputs/side.png", "engine_3d": "blueprint_mv", "remove_bg": False})
+        self.assertGreater(redness["front"], 150)
+        self.assertLess(redness["back"], 50)
+        rows = np.flatnonzero(seen[0].any(axis=1))
+        widths = seen[0][rows].sum(axis=1)
+        self.assertLess(widths[: len(rows) // 10].mean(), 0.3 * widths[-len(rows) // 10 :].mean())
+        self.assertEqual(int(np.argmax(item["extents"])), 2)
 
     def test_exploded_parts_joined_by_thin_arrows_lose_to_the_solid_top_view(self):
         import numpy as np
@@ -1199,6 +1533,30 @@ class Trellis2EngineTest(unittest.TestCase):
         self.assertEqual(seen["points"].shape[1], 3)
         self.assertGreater(len(seen["points"]), 1000)
         self.assertGreater(float(np.ptp(seen["points"][:, 2])), 3.0)
+
+    def test_a_slow_trellis_run_is_repeated_at_512(self):
+        import subprocess
+
+        for skeleton, slow, want in ((None, (), "1024"), (None, ("1024",), "512"), ("lightFighter", ("1024",), "512"), (None, ("1024", "512"), None)):
+            tried = []
+
+            def fake(cmd, env, timeout, **kwargs):
+                resolution = cmd[cmd.index("--pipeline-type") + 1]
+                tried.append(resolution)
+                if resolution in slow:
+                    Path(cmd[cmd.index("--output") + 1] + ".glb").write_bytes(b"half written")
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                self.assertEqual("--skeleton-points" in cmd, skeleton is not None)
+                return self.fake_trellis(cmd, env, **kwargs)
+
+            with self.subTest(skeleton=skeleton, slow=slow), mock.patch.object(serve, "TRELLIS_BIN", Path(sys.executable)), mock.patch.object(serve.subprocess, "run", side_effect=fake):
+                if want is None:
+                    with self.assertRaisesRegex(RuntimeError, "both 1024 and 512"):
+                        serve.generate_trellis2_mesh(blank_rgba(), 7, 6000, skeleton=skeleton)
+                else:
+                    mesh, _ = serve.generate_trellis2_mesh(blank_rgba(), 7, 6000, skeleton=skeleton)
+                    self.assertEqual(mesh.metadata["trellis_resolution"], want)
+                self.assertEqual(tried, ["1024", "512"] if slow else ["1024"])
 
     def test_only_a_known_skeleton_from_an_outputs_item_guides_trellis(self):
         import json as _json
@@ -1667,6 +2025,21 @@ class ShipRefitTest(unittest.TestCase):
                     self.assertLess(out.max(), 1.35)
                     self.assertEqual(bool(np.linalg.norm(out, axis=1).max() > 1.3), square)
 
+    def test_engine_fronts_are_closed_by_an_armoured_cap(self):
+        import numpy as np
+        import ship_refit
+
+        for square in (False, True):
+            with self.subTest(square=square):
+                kit = ship_refit.Kit()
+                ship_refit.build_nozzle(kit, 0.17, 0.6, ship_refit.Kit(), square=square)
+                points, faces, _, _ = kit.mesh()
+                bow = ship_refit.ship_views(points, faces)["bow"]
+                inside = ship_refit.shaped_radius(bow.point[..., 0], bow.point[..., 1], square) < 0.16
+                self.assertGreater((bow.hit & inside).sum(), 1000)
+                self.assertGreater(bow.point[bow.hit & inside][:, 2].min(), 0.6)
+                self.assertGreater(bow.normal[bow.hit & inside][:, 2].min(), -1e-6)
+
     def test_orientation_and_engines_hold_when_round_and_square_shapes_are_mixed(self):
         import numpy as np
         import ship_refit
@@ -1699,6 +2072,25 @@ class ShipRefitTest(unittest.TestCase):
         self.assertEqual([e[5] for e in ship_refit.find_engines(boxy.vertices, boxy.faces)], [True, True])
         mixed = hull([(0, 0.12, stern)], [(-0.4, 0.15, stern), (0.4, 0.15, stern)])
         self.assertEqual(sorted((round(e[0], 1), e[5]) for e in ship_refit.find_engines(mixed.vertices, mixed.faces)), [(-0.4, True), (0.0, False), (0.4, True)])
+
+    def test_a_hollow_engine_box_is_measured_by_its_outer_shell(self):
+        import ship_refit
+        import trimesh
+
+        parts = [trimesh.creation.box(extents=[0.6, 0.3, 2.6])]
+        for x in (-0.5, 0.5):
+            parts.append(trimesh.creation.box(extents=[0.34, 0.38, 0.6]).apply_translation([x, 0.0, -1.4]))
+        hull = trimesh.util.concatenate(parts).subdivide_to_size(0.1)
+        opening = [(x, 0.0, 0.12, -1.67, -1.13, True) for x in (0.5, -0.5)]
+        ring = [(x, 0.0, 0.13, -1.67, -1.13, False) for x in (0.5, -0.5)]
+        self.assertLess(ship_refit.rim_share(hull.vertices, hull.faces, opening[0]), ship_refit.LEAST_RIM)
+        with mock.patch.object(ship_refit, "engine_rims", return_value=(ring, opening)):
+            engines = ship_refit.find_engines(hull.vertices, hull.faces)
+        self.assertEqual([e[5] for e in engines], [True, True])
+        for engine in engines:
+            self.assertAlmostEqual(engine[2], 0.17, delta=0.02)
+        shell = (0.5, 0.0, 0.17, -1.67, -1.13, True)
+        self.assertEqual(ship_refit.outer_box(hull.vertices, hull.faces, shell)[1], shell)
 
     def test_a_bridge_that_rises_slowly_is_found_but_an_even_slope_is_not_a_bridge(self):
         import numpy as np
@@ -2084,6 +2476,45 @@ class ShipRefitTest(unittest.TestCase):
         self.assertFalse(livery.striped(rim - [0.1, 0, 0]).any())
         self.assertGreater(len(plates), 5)
         self.assertEqual(max(livery.striped(points).mean() for points in plates), 0)
+
+    def test_the_paint_is_the_colour_that_runs_along_both_edges_not_a_wider_shade(self):
+        import numpy as np
+        import ship_builder
+        import ship_refit
+
+        ship = ship_refit.read_ship(self.ship(bridge=True, detail=0.05))
+        lines = ship_builder.measured_lines(ship.vertices, ship.faces, ship.engines)
+        x, y, z = ship.raw.points.T
+        green, blue, red, crimson, dark_green = (40, 130, 100), (55, 85, 120), (200, 60, 40), (200, 20, 60), (18, 62, 48)
+        deck, side = (y > 0.24) & (y < 0.26), (abs(x) > 0.54) & (y > 0.1)
+        rim, along = side | (deck & (abs(x) > 0.5)), (z > -0.8) & (z < 1.0)
+        shade, bands = deck & (z > 1.0) & (z < 1.4), deck & ((abs(z - 0.4) < 0.05) | (abs(z - 1.2) < 0.05))
+        inboard = deck & (abs(x) > 0.3) & (abs(x) < 0.43) & along
+
+        def livery(*coats):
+            ship.raw.albedo = np.full((len(x), 3), (120, 124, 130), np.float32) / 255
+            for where, colour in coats:
+                ship.raw.albedo[where] = np.array(colour) / 255
+            return ship_builder.Livery(ship.raw, lines, 0.4)
+
+        for case, coats, paint, edges, crossed in (
+            ("green rim, blue shade", [(shade, blue), (rim & along, green)], green, True, 0),
+            ("green on one side", [(shade, blue), (rim & along & (x > 0), green)], blue, False, None),
+            ("dark deck beside the rim", [(shade, blue), (inboard, dark_green), (rim & along, green)], green, True, None),
+            ("dark deck up to the rim", [(shade, blue), (deck & (abs(x) < 0.45) & along, dark_green), (deck & (abs(x) > 0.5) & along, green)], green, True, None),
+            ("one side starts later", [(deck & (abs(x) > 0.5) & along & ((x > 0) | (z > -0.1)), green)], green, True, 0),
+            ("purer stretch of the same stripe", [(bands, red), (deck & (abs(x) > 0.5) & along, red), (deck & (abs(x) > 0.5) & (z > 0.0) & (z < 0.9), crimson)], red, True, 2),
+            ("red bands, shaded sides", [(side & along, blue), (bands, red)], red, False, 2),
+            ("red edges, shaded sides", [(side & along, blue), (deck & (abs(x) > 0.48) & along, red)], red, True, 0),
+        ):
+            with self.subTest(case):
+                read = livery(*coats)
+                np.testing.assert_allclose(read.paint * 255, paint, atol=2)
+                if edges:
+                    self.assertEqual(len(read.edges), 1)
+                    np.testing.assert_allclose(read.edges[0], [-0.8, 1.0], atol=0.15)
+                if crossed is not None:
+                    self.assertEqual(len(read.bands[0]), crossed)
 
     def test_a_plate_seen_from_the_side_does_not_cover_a_striped_slope_of_the_deck(self):
         import numpy as np

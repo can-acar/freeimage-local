@@ -325,16 +325,25 @@ def rim_share(vertices: np.ndarray, faces: np.ndarray, engine: tuple) -> float:
     return float(np.mean(shares))
 
 
+def outer_box(vertices: np.ndarray, faces: np.ndarray, box: tuple) -> tuple[float, tuple]:
+    share = rim_share(vertices, faces, box)
+    if share >= LEAST_RIM:
+        return share, box
+    x, y, r, *rest = box
+    grown = [(x, y, r * k, *rest) for k in (1.1, 1.2, 1.3, 1.4)]
+    return max([(share, box), *((rim_share(vertices, faces, e), e) for e in grown)])
+
+
 def find_engines(vertices: np.ndarray, faces: np.ndarray) -> list[tuple[float, float, float, float, float, bool]]:
     rounds, squares = engine_rims(vertices, faces)
     ring, box = (max((e for e in engines if e[0]), key=lambda e: e[2], default=None) for engines in (rounds, squares))
     if box is None or ring is not None and max(abs(abs(ring[0]) - abs(box[0])), abs(ring[1] - box[1])) > 0.5 * box[2]:
         return rounds
-    as_ring, as_box = (rim_share(vertices, faces, e) if e else 0.0 for e in (ring, box))
+    as_ring, (as_box, _) = rim_share(vertices, faces, ring) if ring else 0.0, outer_box(vertices, faces, box)
     print(f"engine shape: round {as_ring:.2f}, square {as_box:.2f}")
     if as_box < max(LEAST_RIM, as_ring - 0.02):
         return rounds
-    squares = [e for e in squares if rim_share(vertices, faces, e) >= LEAST_RIM]
+    squares = [box for share, box in (outer_box(vertices, faces, e) for e in squares) if share >= LEAST_RIM]
     return squares + [e for e in rounds if all(max(abs(e[0] - q[0]), abs(e[1] - q[1])) > 0.9 * (e[2] + q[2]) for q in squares)]
 
 

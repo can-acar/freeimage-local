@@ -87,19 +87,20 @@ def main() -> None:
     parser.add_argument("image")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--pipeline-type", default="1024")
     parser.add_argument("--texture-size", type=int, default=2048)
     parser.add_argument("--skeleton-points", required=True)
     parser.add_argument("--start", type=float, default=0.8)
     args = parser.parse_args()
 
-    pipeline = load_pipeline("1024")
+    pipeline = load_pipeline(args.pipeline_type)
     image = open_image(args.image)
     try:
         guide(pipeline, image, args)
     except Exception as exc:
         print(f"skeleton guidance skipped: {exc}", flush=True)
 
-    generate_glb(pipeline, image, seed=args.seed, pipeline_type="1024", texture_size=args.texture_size, output_base=args.output)
+    generate_glb(pipeline, image, seed=args.seed, pipeline_type=args.pipeline_type, texture_size=args.texture_size, output_base=args.output)
 
 
 if __name__ == "__main__":

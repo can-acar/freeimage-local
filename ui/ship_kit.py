@@ -208,8 +208,14 @@ def build_nozzle(kit: Kit, radius: float, length: float, glow: Kit, armour: Fini
         sleeve += [[r * 1.12, a], [r * 1.12, b - 0.1 * r], [r * 1.05, b - 0.07 * r], [r * 1.05, b + 0.05 * r]]
     sleeve[-1:] = [[r * 1.0, length + 0.12 * r], [r * 0.86, length + 0.16 * r]]
     kit.lathe(sleeve, armour, seg)
-    kit.lathe([[r * 0.86, length + 0.16 * r], [r * 0.78, length - 0.1 * r], [r * 0.74, length - 0.5 * r]], GUNMETAL, seg, cap_end=True)
-    kit.lathe([[r * 0.34, length - 0.5 * r], [r * 0.24, length - 0.2 * r], [r * 0.06, length - 0.02 * r]], STEEL, 18, cap_end=True)
+    with kit.at(frame_at(0, 0, length)):
+        kit.lathe([[0.86 * r, 0.16 * r], [0.83 * r, 0.04 * r], [0.77 * r, 0.04 * r]], GUNMETAL, seg)
+        kit.lathe([[0.77 * r, 0.04 * r], [0.77 * r, 0.2 * r], [0.7 * r, 0.27 * r], [0.4 * r, 0.33 * r], [0.38 * r, 0.25 * r]], armour, seg)
+        kit.lathe([[0.38 * r, 0.25 * r], [0.29 * r, 0.25 * r]], GUNMETAL, seg)
+        kit.lathe([[0.29 * r, 0.25 * r], [0.29 * r, 0.36 * r], [0.23 * r, 0.41 * r]], FRAME, seg, cap_end=True)
+        for i in range(8):
+            with kit.at(frame_at(0, 0, 0.3 * r, roll=(i + 0.5) / 4 * math.pi)), kit.at(frame_at(0, 0.56 * r, 0)):
+                kit.block(0.08 * r, 0.26 * r, 0.1 * r, FRAME, 0.015 * r)
     bell = [[r * (0.84 + 0.2 * t**0.62), -t * r * 0.85] for t in np.linspace(0, 1, 9)]
     kit.lathe([[r * 0.96, -r * 0.88], *bell[::-1]], STEEL, seg)
     kit.lathe([[r * 0.5, -r * 0.02], [r * 0.7, -r * 0.2], [r * 0.88, -r * 0.55], [r * 0.99, -r * 0.88]], GUNMETAL, seg)
